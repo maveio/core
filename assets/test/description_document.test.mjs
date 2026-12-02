@@ -286,6 +286,52 @@ test('Add line starts at zero without a cursor and makes space if zero is occupi
   ]) }), null, [], 20, 'new'), null)
 })
 
+test('Add line uses the playhead to insert a cue in time order regardless of the cursor', () => {
+  for (const kind of ['subtitle', 'audio_description']) {
+    let state = EditorState.create({ doc: documentFromMoments(moments, kind) })
+    const cursor = state.doc.content.size - 1
+    state = state.apply(addTimedLine(state, cursor, [], 20, 'new', { playhead: 4.1234 }))
+    state = state.apply(state.tr.insertText('New line'))
+    assert.deepEqual(momentsFromDocument(state.doc).moments, [
+      moments[0], { id: 'new', start: 4.123, text: 'New line' }, moments[1],
+    ])
+  }
+})
+
+test('Add line keeps the playhead timestamp valid at an occupied time or at the video end', () => {
+  const state = EditorState.create({ doc: documentFromMoments(moments, 'subtitle') })
+  const occupied = addTimedLine(state, null, [], 20, 'new', { playhead: 2.5 })
+  const atEnd = addTimedLine(state, null, [], 20, 'new', { playhead: 20 })
+  assert.equal(momentsFromDocument(occupied.doc).moments[1].start, 2.501)
+  assert.equal(momentsFromDocument(atEnd.doc).moments.at(-1).start, 19.999)
+})
+
+test('Enter inserts after the current AD cue using its timing, even while the video is elsewhere', () => {
+  const doc = documentFromMoments(moments, 'audio_description')
+  const state = EditorState.create({ doc })
+  const cursor = doc.content.size - doc.lastChild.nodeSize - 1
+  const tr = addTimedLine(state, cursor, [{ id: 'first', end: 4.125 }], 20, 'new', {
+    afterCursor: true, playhead: 12,
+  })
+  assert.deepEqual(momentsFromDocument(tr.doc).moments, [
+    moments[0], { id: 'new', start: 4.125, text: '' }, moments[1],
+  ])
+})
+
+test('Enter uses a later playhead after the last AD cue and otherwise uses its playback end', () => {
+  const doc = documentFromMoments(moments, 'audio_description')
+  const state = EditorState.create({ doc })
+  const cursor = doc.content.size - 1
+  for (const [playhead, start] of [[12.375, 12.375], [4, 8], [6.25, 8]]) {
+    const tr = addTimedLine(state, cursor, [{ id: 'second', end: 8 }], 20, 'new', {
+      afterCursor: true, playhead,
+    })
+    assert.deepEqual(momentsFromDocument(tr.doc).moments, [
+      ...moments, { id: 'new', start, text: '' },
+    ])
+  }
+})
+
 test('converting a typed time before another label keeps cues in separate paragraphs', () => {
   const doc = documentFromMoments(moments, 'subtitle')
   let state = EditorState.create({ doc })

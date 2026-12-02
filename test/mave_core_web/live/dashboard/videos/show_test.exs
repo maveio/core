@@ -2807,7 +2807,8 @@ defmodule MaveCoreWeb.Live.Dashboard.Videos.ShowTest do
       |> render_submit()
     end)
 
-    assert has_element?(view, "#subtitle-text-editor [role=status]", "Generating audio")
+    assert has_element?(view, "#save-description-document[disabled]", "Generating…")
+    assert has_element?(view, "#description-generation-status[role=status]", "Generating audio")
     queued = Repo.get!(AudioDescription, description.id)
 
     job =
@@ -2865,7 +2866,7 @@ defmodule MaveCoreWeb.Live.Dashboard.Videos.ShowTest do
     assert vtt =~ "00:00:02.000 --> 00:00:02.500"
 
     assert_eventually(fn ->
-      !has_element?(view, "#subtitle-text-editor [role=status]", "Generating audio")
+      !has_element?(view, "#save-description-document", "Generating…")
     end)
 
     assert has_element?(view, "#description-document[data-read-only=false]")

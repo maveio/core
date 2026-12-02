@@ -1086,12 +1086,12 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
           class="flex h-full min-h-0 flex-col [&_.fieldset]:mb-0 [&_.fieldset]:min-w-0"
         >
           <div
+            :if={!@generating_audio}
             role="status"
             class="my-3 flex items-center gap-2 shrink-0 text-xs leading-5 text-stone-400"
           >
-            <.media_spinner :if={Map.get(@subtitle_editor, :render_status) == "queued"} />
             <div>
-              <span :if={!@subtitle_editor.webvtt_view and !@generating_audio}>
+              <span :if={!@subtitle_editor.webvtt_view}>
                 {gettext(
                   "Type a time in brackets, like [00:40], then press Space to add a time label."
                 )}
@@ -1103,8 +1103,6 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
                   {description_fit_message(@subtitle_editor.revision)}
                 <% @subtitle_editor.kind == :audio_description and @subtitle_editor.render_status == "failed" -> %>
                   {gettext("The audio update failed. Your edits are saved. Press Save to retry.")}
-                <% @subtitle_editor.kind == :audio_description and @subtitle_editor.render_status == "queued" -> %>
-                  {gettext("Generating audio… Editing will be available when it finishes.")}
                 <% @subtitle_editor.webvtt_view -> %>
                   {gettext("Edit or paste WebVTT, including cue timings and line breaks.")}
                 <% @subtitle_editor.kind == :audio_description and !@subtitle_editor.render_enabled -> %>
@@ -1116,6 +1114,9 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
                     "Click a start or end time to edit it. Press Enter for a new line in the same subtitle."
                   )}
                 <% true -> %>
+                  {gettext(
+                    "Press Enter to add a timed line. Press Shift+Enter to continue the current cue."
+                  )}
               <% end %>
             </div>
           </div>
@@ -1294,10 +1295,16 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
                 do: gettext("Back to editor"),
                 else: gettext("Edit WebVTT")}
             </.dash_button>
+            <span id="description-generation-status" role="status" class="sr-only">
+              {if @generating_audio,
+                do: gettext("Generating audio… Editing will be available when it finishes.")}
+            </span>
             <.dash_button
+              id="save-description-document"
               variant="primary"
               loading_on_submit
               loading_label={gettext("Saving…")}
+              aria-describedby={if @generating_audio, do: "description-generation-status"}
               class="min-w-28 shrink-0 justify-center whitespace-nowrap"
               disabled={
                 @generating_audio or
@@ -1312,9 +1319,26 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
                   !valid_editor_labels?(@subtitle_editor)
               }
             >
-              {if Map.get(@subtitle_editor, :render_enabled, false),
-                do: gettext("Save & generate audio"),
-                else: gettext("Save")}
+              <span class="inline-grid place-items-center">
+                <span
+                  class={["col-start-1 row-start-1", @generating_audio && "invisible"]}
+                  aria-hidden={if @generating_audio, do: "true"}
+                >
+                  {if Map.get(@subtitle_editor, :render_enabled, false),
+                    do: gettext("Save & generate audio"),
+                    else: gettext("Save")}
+                </span>
+                <span
+                  :if={@generating_audio}
+                  class="col-start-1 row-start-1 inline-flex items-center gap-2"
+                >
+                  <span
+                    aria-hidden="true"
+                    class="size-4 shrink-0 animate-spin rounded-full border border-current border-r-transparent"
+                  />
+                  {gettext("Generating…")}
+                </span>
+              </span>
             </.dash_button>
           </div>
           <template data-preview-template>
