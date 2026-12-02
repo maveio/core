@@ -6,6 +6,7 @@ defmodule MaveCore.Workers.AccountDeletionWorker do
   alias MaveCore.Embeds.Embed
   alias MaveCore.Flow
   alias MaveCore.Media.Storage
+  alias MaveCore.Playback
   alias MaveCore.Repo
   alias MaveCore.Spaces
   alias MaveCore.Spaces.Space
@@ -20,7 +21,11 @@ defmodule MaveCore.Workers.AccountDeletionWorker do
     case Repo.get(Space, space_id) do
       %Space{deleted_at: deleted_at} = space when not is_nil(deleted_at) ->
         if space.hash == args["space_hash"] and space.region == args["space_region"] do
-          protect_batch(space, Map.get(args, "cursor"), job)
+          cursor = Map.get(args, "cursor")
+
+          with :ok <- maybe_revoke_public_access(space, cursor) do
+            protect_batch(space, cursor, job)
+          end
         else
           {:cancel, :space_storage_changed}
         end
@@ -29,6 +34,9 @@ defmodule MaveCore.Workers.AccountDeletionWorker do
         {:cancel, :space_not_deleted}
     end
   end
+
+  defp maybe_revoke_public_access(space, nil), do: Playback.revoke_public_access(space)
+  defp maybe_revoke_public_access(_space, _cursor), do: :ok
 
   defp protect_batch(space, cursor, job) do
     query = from(e in Embed, where: e.space_id == ^space.id and e.type == :video)

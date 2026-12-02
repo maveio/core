@@ -75,10 +75,11 @@ defmodule MaveCore.Spaces do
     |> unique_result()
   end
 
-  def sync_bucket_access_for_space_hash(space_hash, storage_profile \\ nil)
+  def sync_bucket_access_for_space_hash(space_hash, storage_profile \\ nil, opts \\ [])
 
-  def sync_bucket_access_for_space_hash(space_hash, storage_profile) when is_binary(space_hash) do
-    sync_domain_cors_by_hash(space_hash, storage_profile)
+  def sync_bucket_access_for_space_hash(space_hash, storage_profile, opts)
+      when is_binary(space_hash) do
+    sync_domain_cors_by_hash(space_hash, storage_profile, opts)
   end
 
   def list_domains(%Space{id: space_id}) do
@@ -887,13 +888,13 @@ defmodule MaveCore.Spaces do
     |> sync_domain_cors_for_space()
   end
 
-  defp sync_domain_cors_by_hash(space_hash, storage_profile) when is_binary(space_hash) do
+  defp sync_domain_cors_by_hash(space_hash, storage_profile, opts) when is_binary(space_hash) do
     normalized_space_hash = normalize_space_hash(space_hash)
 
     normalized_space_hash
     |> get_space_with_domains_by_hash()
     |> maybe_shared_storage_space_for_bucket_sync(normalized_space_hash, storage_profile)
-    |> sync_domain_cors_for_space()
+    |> sync_domain_cors_for_space(opts)
   end
 
   defp get_space_with_domains(space_id) do
@@ -1167,12 +1168,16 @@ defmodule MaveCore.Spaces do
     Logger.warning("Failed to enqueue webhook delivery #{delivery_id}: #{inspect(reason)}")
   end
 
-  defp sync_domain_cors_for_space(nil), do: :ok
+  defp sync_domain_cors_for_space(space, opts \\ [])
+  defp sync_domain_cors_for_space(nil, _opts), do: :ok
 
-  defp sync_domain_cors_for_space(%Space{} = space) do
-    space
-    |> run_domain_cors_sync()
-    |> log_domain_cors_result(space)
+  defp sync_domain_cors_for_space(%Space{} = space, opts) do
+    result = run_domain_cors_sync(space)
+
+    case {Keyword.get(opts, :require_playback_policy, false), result} do
+      {true, {:error, {:playback_policy_sync_failed, _reason}} = error} -> error
+      _other -> log_domain_cors_result(result, space)
+    end
   end
 
   defp run_domain_cors_sync(space) do
