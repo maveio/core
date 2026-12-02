@@ -3,7 +3,6 @@ defmodule MaveCore.Transcription.Mistral do
 
   alias MaveCore.Transcription.Vocabulary
 
-  @endpoint "https://api.mistral.ai/v1/audio/transcriptions"
   @default_model "voxtral-mini-2602"
   @pool_timeout_ms 30_000
   @receive_timeout_ms 30 * 60 * 1000
@@ -99,12 +98,13 @@ defmodule MaveCore.Transcription.Mistral do
         ],
         finch: [pool_timeout: @pool_timeout_ms],
         receive_timeout: @receive_timeout_ms,
+        redirect: false,
         retry: :transient,
         max_retries: 3
       ]
       |> Keyword.put(body_option, body)
 
-    case Req.post(@endpoint, options) do
+    case Req.post(MaveCore.Mistral.url("audio/transcriptions"), options) do
       {:ok, %{status: status} = response} when status in 200..299 -> {:ok, response}
       {:ok, %{status: status, body: body}} -> {:error, {:mistral_request_failed, status, body}}
       {:error, reason} -> {:error, {:mistral_request_failed, reason}}

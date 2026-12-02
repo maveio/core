@@ -2,8 +2,8 @@ defmodule MaveCore.Transcription.MistralLanguageDetector do
   @moduledoc false
 
   alias MaveCore.Languages
+  alias MaveCore.Mistral
 
-  @endpoint "https://api.mistral.ai/v1/chat/completions"
   @default_model "mistral-small-latest"
   @sample_chars 2_000
 
@@ -47,11 +47,12 @@ defmodule MaveCore.Transcription.MistralLanguageDetector do
       }
     }
 
-    case Req.post(@endpoint,
+    case Req.post(Mistral.url("chat/completions"),
            headers: [{"authorization", "Bearer #{key}"}, {"accept", "application/json"}],
            json: body,
            finch: [pool_timeout: 5_000],
            receive_timeout: 15_000,
+           redirect: false,
            retry: false
          ) do
       {:ok, %{status: status, body: body}} when status in 200..299 -> parse_response(body)

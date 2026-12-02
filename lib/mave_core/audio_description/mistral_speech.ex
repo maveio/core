@@ -9,7 +9,8 @@ defmodule MaveCore.AudioDescription.MistralSpeech do
   videos.
   """
 
-  @endpoint "https://api.mistral.ai/v1/audio/speech"
+  alias MaveCore.Mistral
+
   @default_model "voxtral-mini-tts-3-0"
   @default_voices "en:gb_jane_neutral,nl:voice_3145"
   @default_voice "gb_jane_neutral"
@@ -30,12 +31,13 @@ defmodule MaveCore.AudioDescription.MistralSpeech do
 
       request =
         Req.new(
-          url: @endpoint,
+          url: Mistral.url("audio/speech"),
           method: :post,
           json: body,
           headers: [{"authorization", "Bearer #{api_key}"}, {"accept", "application/json"}],
           finch: [pool_timeout: @pool_timeout_ms],
           receive_timeout: @receive_timeout_ms,
+          redirect: false,
           retry: :transient,
           max_retries: 3
         )
