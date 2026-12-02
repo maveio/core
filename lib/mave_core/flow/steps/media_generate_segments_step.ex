@@ -328,6 +328,18 @@ defmodule MaveCore.Flow.Steps.MediaGenerateSegmentsStep do
 
       nil ->
         segments = Enum.map(verified, fn {:ok, segment} -> segment end)
+        publish_booster_segments(context, segments, timing)
+    end
+  end
+
+  defp publish_booster_segments(context, segments, timing) do
+    case StepSupport.publish_direct_uploads(
+           context.storage_adapter,
+           context.bucket,
+           Enum.map(segments, & &1["key"]),
+           context.region
+         ) do
+      :ok ->
         total_size = Enum.reduce(segments, 0, &(&1["file_size"] + &2))
         report_booster_completed(context, timing, total_size)
 
@@ -339,6 +351,9 @@ defmodule MaveCore.Flow.Steps.MediaGenerateSegmentsStep do
           |> maybe_put_booster_instance(timing)
 
         {:ok, segments, total_size, "encoding_booster", mode_meta}
+
+      {:error, reason} ->
+        booster_error(reason)
     end
   end
 

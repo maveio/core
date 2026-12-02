@@ -402,7 +402,16 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeVideoStep do
   defp upload_booster_rendition(context, input_url, options, session) do
     case booster_adapter(:cpu).encode_to_storage(input_url, session.payload, options) do
       {:ok, timing} ->
-        verify_booster_rendition(context, timing)
+        with {:ok, _, _, _} = result <- verify_booster_rendition(context, timing),
+             :ok <-
+               StepSupport.publish_direct_uploads(
+                 context.storage_adapter,
+                 context.bucket,
+                 [context.key],
+                 context.region
+               ) do
+          result
+        end
 
       {:error, reason} ->
         _ = context.storage_adapter.abort_presigned_multipart_upload(session)

@@ -75,7 +75,8 @@ defmodule MaveCore.Playback.StoragePolicy do
     end
   end
 
-  defp verify_origin(embed, visibility, backend) do
+  @doc false
+  def verify_origin(embed, visibility, backend) do
     bucket = Storage.bucket_for_space(embed.space.hash, embed.space.region)
     path = embed.hash <> "/manifest.json"
 

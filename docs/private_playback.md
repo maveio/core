@@ -48,6 +48,13 @@ bucket-wide public-read policy when hotlink protection is disabled. Object ACLs
 and existing bucket policies remain in effect. Private-playback adapters still
 maintain their explicit access policies for protected media.
 
+On storage configured for ACL-based playback, Core stages media objects with
+private ACLs, including direct encoder uploads. Completed writes are granted
+public read only while the matching embed is active and publicly playable.
+Visibility changes and soft deletion serialize with that publication check.
+An ACL-based adapter must still update existing object ACLs and purge cached
+media on visibility changes.
+
 Development includes a MinIO adapter without a CDN. The standalone development
 Compose stack exposes its API on loopback port 9000 (`MAVE_MINIO_API_PORT` can
 change this). For other local setups, set `MAVE_PLAYBACK_STORAGE_ENDPOINT` to the

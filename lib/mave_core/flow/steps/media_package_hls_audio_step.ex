@@ -290,7 +290,14 @@ defmodule MaveCore.Flow.Steps.MediaPackageHlsAudioStep do
              media_kind: "audio",
              channels: package_context.channels
            ),
-         {:ok, files} <- verify_booster_hls_files(package_context, booster_result.files) do
+         {:ok, files} <- verify_booster_hls_files(package_context, booster_result.files),
+         :ok <-
+           StepSupport.publish_direct_uploads(
+             package_context.storage_adapter,
+             package_context.bucket,
+             Enum.map(files, & &1["key"]),
+             package_context.region
+           ) do
       report_booster_completed(package_context, booster_result, files)
 
       {:ok,

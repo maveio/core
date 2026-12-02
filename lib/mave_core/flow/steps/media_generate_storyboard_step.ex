@@ -324,6 +324,13 @@ defmodule MaveCore.Flow.Steps.MediaGenerateStoryboardStep do
   defp verify_booster_storyboard(context, image_key, vtt_key, timing, duration, meta) do
     with {:ok, %{size_bytes: image_size}} when is_integer(image_size) and image_size > 0 <-
            context.storage_adapter.object_info(context.bucket, image_key, context.region),
+         :ok <-
+           StepSupport.publish_direct_uploads(
+             context.storage_adapter,
+             context.bucket,
+             [image_key],
+             context.region
+           ),
          vtt_body <-
            build_vtt(
              duration,

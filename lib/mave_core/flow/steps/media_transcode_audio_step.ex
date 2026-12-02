@@ -376,7 +376,14 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeAudioStep do
              transcode_context.region,
              Signature.audio_output_probe_bytes_limit()
            ),
-         :ok <- Signature.validate_audio_output(prefix, transcode_context.container) do
+         :ok <- Signature.validate_audio_output(prefix, transcode_context.container),
+         :ok <-
+           StepSupport.publish_direct_uploads(
+             transcode_context.storage_adapter,
+             transcode_context.bucket,
+             [key],
+             transcode_context.region
+           ) do
       report_booster_completed(transcode_context, timing, size_bytes)
 
       metadata =

@@ -862,24 +862,14 @@ defmodule MaveCore.Embeds do
   @spec delete_embed(Embed.t()) :: {:ok, Embed.t()} | {:error, term()}
   def delete_embed(%Embed{} = embed) do
     embed = preload_embed(embed)
-    storage = storage_module()
 
-    with :ok <- maybe_hide_embed_assets(storage, embed) do
-      Repo.transaction(fn ->
-        delete_embed_record!(embed)
-
-        embed
-      end)
-      |> unwrap_repo_result()
-      |> maybe_enqueue_embed_event(embed.space || %Space{id: embed.space_id}, :video_deleted)
-      |> maybe_broadcast_embed_updated(%{"action" => "deleted"})
-    end
-  end
-
-  defp maybe_hide_embed_assets(_storage, %Embed{type: :collection}), do: :ok
-
-  defp maybe_hide_embed_assets(storage, %Embed{type: :video} = embed) do
-    storage.update_embed_visibility(embed.space, embed.hash, "private", embed.space.region)
+    Repo.transaction(fn ->
+      delete_embed_record!(embed)
+      embed
+    end)
+    |> unwrap_repo_result()
+    |> maybe_enqueue_embed_event(embed.space || %Space{id: embed.space_id}, :video_deleted)
+    |> maybe_broadcast_embed_updated(%{"action" => "deleted"})
   end
 
   defp storage_module do
@@ -2710,6 +2700,12 @@ defmodule MaveCore.Embeds do
   defp delete_embed_record!(%Embed{type: :video} = embed) do
     space = Repo.one!(from(s in Space, where: s.id == ^embed.space_id, lock: "FOR UPDATE"))
     embed = %{embed | space: space}
+
+    case storage_module().update_embed_visibility(space, embed.hash, "private", space.region) do
+      :ok -> :ok
+      {:error, reason} -> Repo.rollback(reason)
+    end
+
     cancel_video_embed_runs!(embed)
 
     deleted =
