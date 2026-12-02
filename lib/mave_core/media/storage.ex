@@ -1105,16 +1105,13 @@ defmodule MaveCore.Media.Storage do
     case head_bucket(bucket, storage_profile) do
       {:ok, %{status: status}} when status in 200..299 ->
         with :ok <- maybe_put_bucket_cors(bucket, allowed_domains, storage_profile) do
-          if Keyword.get(opts, :sync_policy, true) do
-            put_bucket_access_policy(
-              bucket,
-              allowed_domains,
-              hotlink_protection_enabled,
-              storage_profile
-            )
-          else
-            :ok
-          end
+          maybe_sync_bucket_policy(
+            opts,
+            bucket,
+            allowed_domains,
+            hotlink_protection_enabled,
+            storage_profile
+          )
         end
 
       {:ok, %{status: 404}} ->
@@ -1126,6 +1123,14 @@ defmodule MaveCore.Media.Storage do
 
       {:error, reason} ->
         {:error, reason}
+    end
+  end
+
+  defp maybe_sync_bucket_policy(opts, bucket, domains, hotlink?, profile) do
+    if Keyword.get(opts, :sync_policy, true) do
+      put_bucket_access_policy(bucket, domains, hotlink?, profile)
+    else
+      :ok
     end
   end
 

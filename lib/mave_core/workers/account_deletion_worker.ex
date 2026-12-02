@@ -18,17 +18,20 @@ defmodule MaveCore.Workers.AccountDeletionWorker do
 
   @impl true
   def perform(%Oban.Job{args: %{"space_id" => space_id} = args} = job) do
-    case Repo.get(Space, space_id) do
-      %Space{deleted_at: deleted_at} = space when not is_nil(deleted_at) ->
-        if space.hash == args["space_hash"] and space.region == args["space_region"] do
-          cursor = Map.get(args, "cursor")
+    expected_hash = args["space_hash"]
+    expected_region = args["space_region"]
 
-          with :ok <- maybe_revoke_public_access(space, cursor) do
-            protect_batch(space, cursor, job)
-          end
-        else
-          {:cancel, :space_storage_changed}
+    case Repo.get(Space, space_id) do
+      %Space{deleted_at: deleted_at, hash: ^expected_hash, region: ^expected_region} = space
+      when not is_nil(deleted_at) ->
+        cursor = Map.get(args, "cursor")
+
+        with :ok <- maybe_revoke_public_access(space, cursor) do
+          protect_batch(space, cursor, job)
         end
+
+      %Space{deleted_at: deleted_at} when not is_nil(deleted_at) ->
+        {:cancel, :space_storage_changed}
 
       _ ->
         {:cancel, :space_not_deleted}

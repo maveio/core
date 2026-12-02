@@ -74,16 +74,13 @@ defmodule MaveCore.Playback.ObjectAccess do
           )
         )
 
-      if space_id do
-        public_keys = public_keys(space_id, keys)
-
-        case Storage.set_objects_visibility(bucket, public_keys, "public", profile) do
-          :ok -> :ok
-          {:error, reason} -> Repo.rollback(reason)
-        end
+      with id when is_binary(id) <- space_id,
+           :ok <- Storage.set_objects_visibility(bucket, public_keys(id, keys), "public", profile) do
+        :ok
+      else
+        nil -> :ok
+        {:error, reason} -> Repo.rollback(reason)
       end
-
-      :ok
     end)
     |> case do
       {:ok, :ok} -> :ok
