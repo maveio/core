@@ -117,8 +117,8 @@ defmodule MaveCore.Embeds do
                archived: archived
              })
              |> Repo.insert(),
-           {:ok, embed} <- MaveCore.Playback.initialize_visibility(embed, visibility),
-           :ok <- maybe_attach_to_parent(embed, current_space.id, parent_folder_id) do
+           :ok <- maybe_attach_to_parent(embed, current_space.id, parent_folder_id),
+           {:ok, embed} <- MaveCore.Playback.initialize_visibility(embed, visibility) do
         preload_embed(embed)
       else
         {:error, %Changeset{} = changeset} -> Repo.rollback(changeset)

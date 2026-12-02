@@ -13,6 +13,8 @@ defmodule MaveCore.Playback.Adapter do
   @callback available?(MaveCore.Spaces.Space.t()) :: boolean()
   @callback apply_visibility(MaveCore.Embeds.Embed.t(), :public | :private) ::
               :ok | {:error, term()}
+  @doc "Registers a new public embed with storage while creation holds the space lock."
+  @callback register_public_embed(MaveCore.Embeds.Embed.t()) :: :ok | {:error, term()}
   @callback token_endpoint() :: module()
-  @optional_callbacks token_endpoint: 0
+  @optional_callbacks register_public_embed: 1, token_endpoint: 0
 end
