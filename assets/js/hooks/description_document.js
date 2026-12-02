@@ -56,7 +56,11 @@ export function replaceWithMoment(state, from, to, time, id) {
   return transaction.setSelection(TextSelection.create(transaction.doc, position + 2))
 }
 
-export function addTimedLine(state, cursor, windows, duration, id) {
+export function addTimedLine(state, cursor, windows, duration, id, { playhead, afterCursor = false } = {}) {
+  const endMs = Math.ceil(duration * 1000)
+  const playheadMs = Number.isFinite(playhead) && playhead >= 0
+    ? Math.min(Math.round(playhead * 1000), endMs - 1)
+    : null
   const anchors = []
   state.doc.forEach((paragraph, position) => {
     paragraph.forEach((node, offset) => {
@@ -65,25 +69,31 @@ export function addTimedLine(state, cursor, windows, duration, id) {
       }
     })
   })
-  let index = anchors.findLastIndex(anchor => cursor != null && anchor.position < cursor)
-  if (index < 0 && anchors[0]?.attrs.start === 0) index = 0
+  const placeAtPlayhead = !afterCursor && playheadMs != null
+  let index = anchors.findLastIndex(anchor => placeAtPlayhead
+    ? Math.round(anchor.attrs.start * 1000) <= playheadMs
+    : cursor != null && anchor.position < cursor)
+  if (!placeAtPlayhead && index < 0 && anchors[0]?.attrs.start === 0) index = 0
   // Keep simultaneous existing cues together.
   while (index >= 0 && anchors[index + 1]?.attrs.start === anchors[index].attrs.start) index++
   const previous = anchors[index]
   const next = anchors[index + 1]
-  const limit = Math.ceil((next?.attrs.start ?? duration) * 1000)
-  const tr = state.tr
-  let start = 0
+  const limit = next ? Math.ceil(next.attrs.start * 1000) : endMs
+  let startMs = placeAtPlayhead || !next ? playheadMs ?? 0 : 0
   if (previous) {
     const previousStart = Math.round(previous.attrs.start * 1000)
-    const end = previous.attrs.end ?? windows.find(window => window.id === previous.attrs.id)?.end
-    let ms = Math.max(previousStart + 1, Math.round((end ?? previous.attrs.start + 1) * 1000))
-    if (ms >= limit) ms = Math.floor((previousStart + limit) / 2)
-    if (ms <= previousStart) return null
-    start = ms / 1000
-    if (previous.attrs.end > start) tr.setNodeMarkup(previous.label, null, { ...previous.attrs, end: start })
+    startMs = Math.max(previousStart + 1, startMs)
+    if (!placeAtPlayhead) {
+      const end = previous.attrs.end ?? windows.find(window => window.id === previous.attrs.id)?.end
+      startMs = Math.max(startMs, Math.round((end ?? previous.attrs.start + 1) * 1000))
+      if (startMs >= limit) startMs = Math.floor((previousStart + limit) / 2)
+    }
+    if (startMs <= previousStart) return null
   }
-  if (start * 1000 >= limit) return null
+  if (startMs < 0 || startMs >= limit) return null
+  const start = startMs / 1000
+  const tr = state.tr
+  if (previous?.attrs.end > start) tr.setNodeMarkup(previous.label, null, { ...previous.attrs, end: start })
   const label = [descriptionSchema.nodes.moment.create({ id, start }), descriptionSchema.text(" ")]
   const caret = cursor == null ? null : state.doc.resolve(cursor)
   if (caret?.parent.type === descriptionSchema.nodes.paragraph &&
@@ -335,7 +345,9 @@ export const DescriptionDocumentHook = {
       return replaceWithMoment(state, start, end, time, crypto.randomUUID())
     })
     const subtitle = this.el.dataset.kind === "subtitle"
-    const lineKeys = subtitle ? { Enter: subtitleLineBreak, "Shift-Enter": subtitleLineBreak } : {}
+    const lineKeys = subtitle
+      ? { Enter: subtitleLineBreak, "Shift-Enter": subtitleLineBreak }
+      : { Enter: () => { this.insertLine(true); return true }, "Shift-Enter": baseKeymap.Enter }
     const doc = documentFromMoments(initial, this.el.dataset.kind)
     this.view = new EditorView(this.el, {
       state: EditorState.create({
@@ -366,20 +378,7 @@ export const DescriptionDocumentHook = {
     }
     this.view.dom.addEventListener("focusin", this.pickLine)
     this.view.dom.addEventListener("pointerdown", this.pickLine)
-    this.addLine = () => {
-      const { state } = this.view
-      const cursor = this.linePicked ? this.pickedLabel ?? state.selection.to : null
-      const transaction = addTimedLine(state, cursor, this.playbackWindows,
-        Number(this.el.dataset.duration), crypto.randomUUID())
-      if (!transaction) {
-        this.pushEventTo(this.form, "description_line_unavailable", {})
-        return
-      }
-      this.view.dispatch(transaction.scrollIntoView())
-      this.view.focus()
-      this.linePicked = true
-      this.pickedLabel = null
-    }
+    this.addLine = () => this.insertLine()
     this.addButton.addEventListener("click", this.addLine)
     this.beforeSubmit = () => { this.hidden.value = JSON.stringify(momentsFromDocument(this.view.state.doc).moments) }
     this.form.addEventListener("submit", this.beforeSubmit, true)
@@ -395,6 +394,21 @@ export const DescriptionDocumentHook = {
     this.form.addEventListener("description:playhead", this.onPlayhead)
     this.currentTime = findEditorPlayer(this.form.dataset.playerEmbed)?.currentTime
     this.updated()
+  },
+
+  insertLine(afterCursor = false) {
+    if (this.el.dataset.readOnly === "true") return
+    const { state } = this.view
+    const cursor = this.linePicked ? this.pickedLabel ?? state.selection.to : null
+    const playhead = findEditorPlayer(this.form.dataset.playerEmbed)?.currentTime
+    const transaction = addTimedLine(state, afterCursor ? state.selection.to : cursor, this.playbackWindows,
+      Number(this.el.dataset.duration), crypto.randomUUID(), { playhead, afterCursor })
+    if (!transaction) {
+      this.pushEventTo(this.form, "description_line_unavailable", {})
+      return
+    }
+    this.view.dispatch(transaction.scrollIntoView())
+    this.view.focus()
   },
 
   updated() {
