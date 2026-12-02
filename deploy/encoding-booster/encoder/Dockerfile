@@ -68,7 +68,8 @@ RUN curl --http1.1 --retry 5 --retry-all-errors --retry-delay 2 \
 FROM alpine:3.23
 ARG FFMPEG_VERSION
 
-RUN apk add --no-cache \
+RUN apk upgrade --no-cache \
+  && apk add --no-cache \
       ca-certificates \
       libdav1d \
       lame-libs \
