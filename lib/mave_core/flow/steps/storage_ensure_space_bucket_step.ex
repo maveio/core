@@ -17,27 +17,25 @@ defmodule MaveCore.Flow.Steps.StorageEnsureSpaceBucketStep do
     region = Map.get(run_input, "region")
 
     with {:ok, space_hash} <- StepSupport.require_binary(space_hash, :space_hash) do
-      normalized_space_hash = String.trim(space_hash)
-      storage_adapter = Application.get_env(:mave_core, :flow_storage_adapter, Storage)
-      bucket = Storage.bucket_for_space(normalized_space_hash, region)
+      ensure_space_bucket(String.trim(space_hash), region)
+    end
+  end
 
-      case storage_adapter.ensure_bucket(bucket, region) do
-        :ok ->
-          with :ok <-
-                 Spaces.sync_bucket_access_for_space_hash(normalized_space_hash, region,
-                   require_playback_policy: true
-                 ) do
-            {:ok,
-             %{
-               "bucket" => bucket,
-               "space_hash" => normalized_space_hash,
-               "region" => region
-             }, []}
-          end
+  defp ensure_space_bucket(space_hash, region) do
+    storage_adapter = Application.get_env(:mave_core, :flow_storage_adapter, Storage)
+    bucket = Storage.bucket_for_space(space_hash, region)
 
-        {:error, reason} ->
-          {:error, {:ensure_bucket_failed, reason}}
-      end
+    case storage_adapter.ensure_bucket(bucket, region) do
+      :ok ->
+        with :ok <-
+               Spaces.sync_bucket_access_for_space_hash(space_hash, region,
+                 require_playback_policy: true
+               ) do
+          {:ok, %{"bucket" => bucket, "space_hash" => space_hash, "region" => region}, []}
+        end
+
+      {:error, reason} ->
+        {:error, {:ensure_bucket_failed, reason}}
     end
   end
 end
