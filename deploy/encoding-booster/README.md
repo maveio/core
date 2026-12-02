@@ -18,7 +18,7 @@ object storage -> CPU Serverless FFmpeg -> object storage
 GPU and FLAME routes remain optional deployment fallbacks, but neither is
 required for the normal CPU-booster path.
 
-The CPU image contains a static Go HTTP wrapper and a checksummed FFmpeg 9.0.2
+The CPU image contains a static Go HTTP wrapper and a checksummed FFmpeg 9.1
 source build with `libmp3lame`, `libwebp`, `libx264`, `libx265`, and
 `libsvtav1`, plus `libdav1d` for software AV1 decoding. The GPU image
 uses Ubuntu FFmpeg with H.264/HEVC/AV1 NVENC. Both stream the external HTTPS
@@ -98,9 +98,8 @@ sends periodic progress heartbeats during packaging and storage uploads. A lost
 response cancels the work, and cancellation logs contain elapsed time and output
 counts rather than source URLs.
 
-The previous Alpine runtime supplied FFmpeg 6.1.2. FFmpeg 9.0.2 is built from the
-official release tarball with its SHA-256 pinned in the Dockerfile, so changing
-the version or source bytes is explicit and reviewable. The image build verifies
+FFmpeg 9.1 is built from the official release tarball with its SHA-256 pinned in
+the Dockerfile. The image build verifies
 the release version and all required external codecs, including actual WebP
 frame encoding and AV1-to-JPEG/H.264 decoding and transcoding in the final
 runtime image. Both encoder image builds also run the complete Go encoder test

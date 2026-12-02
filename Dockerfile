@@ -14,7 +14,7 @@
 ARG ELIXIR_VERSION=1.20.4
 ARG OTP_VERSION=29.1.1
 ARG DEBIAN_VERSION=trixie-20261005-slim
-ARG FFMPEG_VERSION=9.0.2
+ARG FFMPEG_VERSION=9.1
 ARG VERSION=dev
 ARG VCS_REF=unknown
 ARG BUILD_DATE=unknown
@@ -102,6 +102,8 @@ RUN ./configure \
   && /opt/ffmpeg/bin/ffmpeg -hide_banner -encoders | grep -q 'libmp3lame' \
   && /opt/ffmpeg/bin/ffmpeg -hide_banner -encoders | grep -q 'libopus' \
   && /opt/ffmpeg/bin/ffmpeg -hide_banner -encoders | grep -q 'libwebp' \
+  && /opt/ffmpeg/bin/ffmpeg -hide_banner -loglevel error \
+    -f lavfi -i color=c=black:s=16x16:d=0.04 -frames:v 1 -c:v libwebp -f null - \
   && mkdir -p /opt/ffmpeg/share/licenses /opt/ffmpeg/share/source \
   && cp COPYING* LICENSE.md /opt/ffmpeg/share/licenses/ \
   && cp /tmp/ffmpeg.tar.xz "/opt/ffmpeg/share/source/ffmpeg-${FFMPEG_VERSION}.tar.xz" \
@@ -203,7 +205,9 @@ RUN apt-get update \
   && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* \
   && ffmpeg -version \
   && ffprobe -version \
-  && ffmpeg -hide_banner -encoders | grep -q 'libx264'
+  && ffmpeg -hide_banner -encoders | grep -q 'libx264' \
+  && ffmpeg -hide_banner -loglevel error \
+    -f lavfi -i color=c=black:s=16x16:d=0.04 -frames:v 1 -c:v libwebp -f null -
 
 # start a new build stage so that the final image will only contain
 # the compiled release and other runtime necessities
