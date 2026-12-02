@@ -10,6 +10,8 @@ defmodule MaveCore.Playback.ObjectAccess do
   alias MaveCore.Spaces.Space
   alias MaveCore.StorageProfiles
 
+  @worker_publish_timeout_ms 60_000
+
   def enabled?(bucket, profile), do: is_binary(space_hash(bucket, profile))
 
   def managed_key?(bucket, key, profile) do
@@ -29,9 +31,36 @@ defmodule MaveCore.Playback.ObjectAccess do
         if keys == [] do
           :ok
         else
-          publish_for_space(bucket, keys, StorageProfiles.resolve(profile), hash)
+          publish_completed_keys(bucket, keys, StorageProfiles.resolve(profile), hash)
         end
     end
+  end
+
+  @doc false
+  def publish_from_worker(bucket, keys, profile) do
+    case space_hash(bucket, profile) do
+      nil -> {:error, :object_acl_playback_not_configured}
+      hash -> publish_for_space(bucket, keys, StorageProfiles.resolve(profile), hash)
+    end
+  end
+
+  # FLAME runners have storage access but do not start a database pool.
+  defp publish_completed_keys(bucket, keys, profile, hash) do
+    case FLAME.Parent.get() do
+      %FLAME.Parent{pid: parent} when node(parent) != node() ->
+        :erpc.call(
+          node(parent),
+          __MODULE__,
+          :publish_from_worker,
+          [bucket, keys, profile],
+          @worker_publish_timeout_ms
+        )
+
+      _parent ->
+        publish_for_space(bucket, keys, profile, hash)
+    end
+  catch
+    :error, {:erpc, reason} -> {:error, {:playback_publication_unavailable, reason}}
   end
 
   defp publish_for_space(bucket, keys, profile, hash) do
