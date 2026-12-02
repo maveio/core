@@ -10,6 +10,7 @@ defmodule MaveCore.Spaces do
   alias MaveCore.Embeds.Embed
   alias MaveCore.LegacyShortUUID
   alias MaveCore.Media.Storage
+  alias MaveCore.Playback.ObjectAccess
   alias MaveCore.PublicApi
   alias MaveCore.PublicHttpUrl
   alias MaveCore.Repo
@@ -651,7 +652,8 @@ defmodule MaveCore.Spaces do
         "audio_description_enabled"
       ])
 
-    with :ok <- authorize_feature_change(space, attrs),
+    with :ok <- authorize_hotlink_change(space, attrs),
+         :ok <- authorize_feature_change(space, attrs),
          {:ok, updated_space} <- space |> Space.features_changeset(attrs) |> Repo.update() do
       if Map.has_key?(attrs, "hotlink_protection_enabled") do
         sync_domain_cors(updated_space.id)
@@ -679,6 +681,17 @@ defmodule MaveCore.Spaces do
   end
 
   defp authorize_feature_change(_space, _attrs), do: :ok
+
+  defp authorize_hotlink_change(space, %{"hotlink_protection_enabled" => value})
+       when value in [true, "true"] do
+    bucket = Storage.bucket_for_space(space.hash, space.region)
+
+    if ObjectAccess.enabled?(bucket, space.region),
+      do: {:error, :incompatible_playback_storage},
+      else: :ok
+  end
+
+  defp authorize_hotlink_change(_space, _attrs), do: :ok
 
   def update_space_processing(%Space{} = space, attrs) when is_map(attrs) do
     attrs =

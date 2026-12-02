@@ -6,6 +6,7 @@ defmodule MaveCore.Media.Storage do
   require Logger
 
   alias MaveCore.Media.CdnCache
+  alias MaveCore.Playback.ObjectAccess
   alias MaveCore.SafeFile
   alias MaveCore.SharedStorageSpace
   alias MaveCore.Spaces.Space
@@ -398,7 +399,7 @@ defmodule MaveCore.Media.Storage do
         {"content-type", content_type},
         {"content-length", Integer.to_string(size)}
       ]
-      |> maybe_add_public_read_header(storage_profile, opts)
+      |> put_public_object_acl(bucket, path, storage_profile, opts)
 
     put_object_with_retry(
       bucket,
@@ -408,6 +409,7 @@ defmodule MaveCore.Media.Storage do
       fn -> SafeFile.stream_read!(source_path) end
     )
     |> handle_response()
+    |> publish_written_object(bucket, path, storage_profile, opts)
   end
 
   @doc """
@@ -424,10 +426,11 @@ defmodule MaveCore.Media.Storage do
     headers =
       [{"content-type", content_type}]
       |> maybe_add_content_length_header(opts)
-      |> maybe_add_public_read_header(storage_profile, opts)
+      |> put_public_object_acl(bucket, path, storage_profile, opts)
 
     put_object_with_retry(bucket, path, storage_profile, headers, fn -> body end)
     |> handle_response()
+    |> publish_written_object(bucket, path, storage_profile, opts)
   end
 
   @doc """
@@ -641,7 +644,7 @@ defmodule MaveCore.Media.Storage do
         {"content-type", content_type},
         {"content-length", Integer.to_string(content_length)}
       ]
-      |> maybe_add_public_read_header(storage_profile, public: true)
+      |> put_public_object_acl(bucket, path, storage_profile, public: true)
 
     with {:ok, endpoint} <- required_storage_config(config, :endpoint),
          {:ok, access_key_id} <- required_storage_config(config, :access_key_id),
@@ -717,7 +720,9 @@ defmodule MaveCore.Media.Storage do
        ) do
     headers =
       [{"x-amz-copy-source", copy_source_header(source_bucket, source_path)}]
-      |> maybe_add_public_read_header(storage_profile, public: true)
+      |> put_public_object_acl(destination_bucket, destination_path, storage_profile,
+        public: true
+      )
 
     case Req.put(build_req(destination_bucket, storage_profile),
            url: "/#{destination_path}",
@@ -725,7 +730,7 @@ defmodule MaveCore.Media.Storage do
            headers: headers
          ) do
       {:ok, %{status: status}} when status in 200..299 ->
-        :ok
+        ObjectAccess.publish(destination_bucket, [destination_path], storage_profile)
 
       {:ok, %{status: status}} ->
         {:error, {:copy_failed, status}}
@@ -1091,7 +1096,7 @@ defmodule MaveCore.Media.Storage do
   If the bucket doesn't exist yet, this is treated as a no-op so the dashboard can
   persist the space settings before storage provisioning catches up.
   """
-  def sync_space_domain_cors(%Space{} = space) do
+  def sync_space_domain_cors(%Space{} = space, opts \\ []) do
     storage_profile = StorageProfiles.resolve(space.region)
     bucket = bucket_for_space(space.hash, storage_profile)
     allowed_domains = allowed_domains_for_space(space)
@@ -1100,12 +1105,16 @@ defmodule MaveCore.Media.Storage do
     case head_bucket(bucket, storage_profile) do
       {:ok, %{status: status}} when status in 200..299 ->
         with :ok <- maybe_put_bucket_cors(bucket, allowed_domains, storage_profile) do
-          put_bucket_access_policy(
-            bucket,
-            allowed_domains,
-            hotlink_protection_enabled,
-            storage_profile
-          )
+          if Keyword.get(opts, :sync_policy, true) do
+            put_bucket_access_policy(
+              bucket,
+              allowed_domains,
+              hotlink_protection_enabled,
+              storage_profile
+            )
+          else
+            :ok
+          end
         end
 
       {:ok, %{status: 404}} ->
@@ -1152,6 +1161,39 @@ defmodule MaveCore.Media.Storage do
   def set_object_visibility(_bucket, _key, _visibility, _storage_profile),
     do: {:error, :invalid_object_visibility}
 
+  @doc "Publishes completed direct media uploads according to the current video visibility."
+  def publish_written_objects(bucket, keys, storage_profile),
+    do: ObjectAccess.publish(bucket, keys, storage_profile)
+
+  @doc false
+  def set_objects_visibility(_bucket, [], _visibility, _storage_profile), do: :ok
+
+  def set_objects_visibility(bucket, keys, visibility, storage_profile)
+      when visibility in ["private", "public"] do
+    if object_acl_enabled_for_profile?(storage_profile) do
+      acl = if visibility == "private", do: "private", else: "public-read"
+      update_keys_acl(bucket, keys, acl, storage_profile)
+    else
+      {:error, :object_acl_disabled}
+    end
+  end
+
+  @doc "Updates the object ACLs below a prefix, except for explicitly excluded keys."
+  def set_prefix_visibility(bucket, prefix, visibility, storage_profile, opts \\ [])
+      when is_binary(prefix) and prefix != "" and visibility in ["private", "public"] do
+    if object_acl_enabled_for_profile?(storage_profile) do
+      excluded = MapSet.new(Keyword.get(opts, :except, []))
+      acl = if visibility == "private", do: "private", else: "public-read"
+
+      with {:ok, keys} <- list_prefix_keys(bucket, prefix, storage_profile) do
+        keys = Enum.reject(keys, &MapSet.member?(excluded, &1))
+        update_keys_acl(bucket, keys, acl, storage_profile)
+      end
+    else
+      {:error, :object_acl_disabled}
+    end
+  end
+
   @doc "Reads an object's ACL document without fetching the object."
   def get_object_acl(bucket, key, storage_profile) do
     encoded_key = URI.encode(key, &(URI.char_unreserved?(&1) or &1 == ?/))
@@ -1173,15 +1215,18 @@ defmodule MaveCore.Media.Storage do
     storage_profile = StorageProfiles.resolve(storage_profile)
     bucket = bucket_for_space(space_hash, storage_profile)
     prefix = "#{embed_hash}/"
-    acl = if visibility == "private", do: "private", else: "public-read"
 
-    if object_acl_enabled_for_profile?(storage_profile) do
-      with {:ok, keys} <- list_prefix_keys(bucket, prefix, storage_profile),
-           :ok <- update_keys_acl(bucket, keys, acl, storage_profile) do
+    cond do
+      object_acl_enabled_for_profile?(storage_profile) ->
+        with :ok <- set_prefix_visibility(bucket, prefix, visibility, storage_profile) do
+          CdnCache.purge_best_effort(cache_space, storage_profile, [prefix])
+        end
+
+      ObjectAccess.enabled?(bucket, storage_profile) ->
+        {:error, :object_acl_disabled}
+
+      true ->
         CdnCache.purge_best_effort(cache_space, storage_profile, [prefix])
-      end
-    else
-      CdnCache.purge_best_effort(cache_space, storage_profile, [prefix])
     end
   end
 
@@ -1954,7 +1999,12 @@ defmodule MaveCore.Media.Storage do
         {"x-amz-metadata-directive", metadata_directive}
       ]
       |> maybe_add_replacement_content_type(metadata_directive, context.content_type)
-      |> maybe_add_public_read_header(context.destination_storage_profile, public: true)
+      |> put_public_object_acl(
+        context.destination_bucket,
+        context.destination_path,
+        context.destination_storage_profile,
+        public: true
+      )
 
     result =
       build_req(context.destination_bucket, context.destination_storage_profile)
@@ -1967,7 +2017,7 @@ defmodule MaveCore.Media.Storage do
 
     case result do
       {:ok, %Req.Response{status: status}} when status in 200..299 ->
-        :ok
+        publish_copy(context)
 
       {:ok, %Req.Response{status: status}} ->
         {:error, {:server_side_copy_failed, status}}
@@ -2016,7 +2066,7 @@ defmodule MaveCore.Media.Storage do
 
         case result do
           :ok ->
-            :ok
+            publish_copy(context)
 
           {:error, reason} ->
             _ =
@@ -2146,7 +2196,7 @@ defmodule MaveCore.Media.Storage do
 
         case result do
           :ok ->
-            :ok
+            publish_copy(context)
 
           {:error, reason} ->
             _ =
@@ -2168,7 +2218,9 @@ defmodule MaveCore.Media.Storage do
   defp initiate_multipart_upload(bucket, path, storage_profile, content_type, opts \\ []) do
     headers =
       [{"content-type", content_type}]
-      |> maybe_add_public_read_header(storage_profile, public: Keyword.get(opts, :public, true))
+      |> put_public_object_acl(bucket, path, storage_profile,
+        public: Keyword.get(opts, :public, true)
+      )
 
     result =
       build_req(bucket, storage_profile)
@@ -2728,8 +2780,10 @@ defmodule MaveCore.Media.Storage do
   end
 
   defp put_object_acl(bucket, key, acl, storage_profile) do
+    encoded_key = URI.encode(key, &(URI.char_unreserved?(&1) or &1 == ?/))
+
     case Req.put(build_req(bucket, storage_profile),
-           url: "/#{key}?acl",
+           url: "/#{encoded_key}?acl",
            body: "",
            headers: [{"x-amz-acl", acl}]
          ) do
@@ -3204,12 +3258,35 @@ defmodule MaveCore.Media.Storage do
     |> String.replace("&amp;", "&")
   end
 
-  defp maybe_add_public_read_header(headers, storage_profile, opts) do
-    if Keyword.get(opts, :public, false) and public_read_acl_enabled_for_profile?(storage_profile) do
-      headers ++ [{"x-amz-acl", "public-read"}]
+  defp put_public_object_acl(headers, bucket, path, storage_profile, opts) do
+    if Keyword.get(opts, :public, false) and object_acl_enabled_for_profile?(storage_profile) do
+      acl =
+        if ObjectAccess.managed_key?(bucket, path, storage_profile),
+          do: "private",
+          else: "public-read"
+
+      headers ++ [{"x-amz-acl", acl}]
     else
       headers
     end
+  end
+
+  defp publish_written_object({:ok, _body} = result, bucket, path, storage_profile, opts) do
+    if Keyword.get(opts, :public, false) do
+      with :ok <- ObjectAccess.publish(bucket, [path], storage_profile), do: result
+    else
+      result
+    end
+  end
+
+  defp publish_written_object(error, _bucket, _path, _storage_profile, _opts), do: error
+
+  defp publish_copy(context) do
+    ObjectAccess.publish(
+      context.destination_bucket,
+      [context.destination_path],
+      context.destination_storage_profile
+    )
   end
 
   defp copy_source_header(bucket, path) do
@@ -3221,11 +3298,8 @@ defmodule MaveCore.Media.Storage do
     "/#{bucket}/#{encoded_path}"
   end
 
-  defp public_read_acl_enabled_for_profile?(storage_profile) do
-    object_acl_enabled_for_profile?(storage_profile)
-  end
-
-  defp object_acl_enabled_for_profile?(storage_profile) do
+  @doc "Returns whether the storage profile supports per-object ACL mutations."
+  def object_acl_enabled_for_profile?(storage_profile) do
     config = config_for_profile(storage_profile)
 
     case config_value(config, :object_acl) do

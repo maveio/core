@@ -17,6 +17,14 @@ defmodule MaveCore.Flow.Steps.Support do
   @tmp_component ~r/^[A-Za-z0-9_-]+$/
   @tmp_root_name "mave-flow"
 
+  def publish_direct_uploads(storage, bucket, keys, region) do
+    if function_exported?(storage, :publish_written_objects, 3) do
+      storage.publish_written_objects(bucket, keys, region)
+    else
+      :ok
+    end
+  end
+
   @spec strict_enabled?(map(), map(), String.t()) :: boolean()
   def strict_enabled?(params, run_input, run_input_key) do
     case Map.fetch(run_input, run_input_key) do

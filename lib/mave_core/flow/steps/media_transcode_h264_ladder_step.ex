@@ -665,11 +665,18 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeH264LadderStep do
   end
 
   defp verified_booster_object(context, variant, timing) do
-    case context.storage_adapter.object_info(context.bucket, variant.key, context.region) do
-      {:ok, %{size_bytes: size_bytes}} when is_integer(size_bytes) and size_bytes > 0 ->
-        {:ok, Map.put(timing, :size_bytes, size_bytes),
-         uploaded_variant(context, variant, size_bytes)}
-
+    with {:ok, %{size_bytes: size_bytes}} when is_integer(size_bytes) and size_bytes > 0 <-
+           context.storage_adapter.object_info(context.bucket, variant.key, context.region),
+         :ok <-
+           StepSupport.publish_direct_uploads(
+             context.storage_adapter,
+             context.bucket,
+             [variant.key],
+             context.region
+           ) do
+      {:ok, Map.put(timing, :size_bytes, size_bytes),
+       uploaded_variant(context, variant, size_bytes)}
+    else
       {:error, reason} ->
         {:error, {:rendition_upload_verification_failed, variant.size, reason}}
 

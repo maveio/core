@@ -216,7 +216,14 @@ defmodule MaveCore.Flow.Steps.MediaPackageHlsVariantStep do
              upload_token,
              encoding_booster_package_options(input_url)
            ),
-         {:ok, files} <- verify_booster_hls_files(package_context, booster_result.files) do
+         {:ok, files} <- verify_booster_hls_files(package_context, booster_result.files),
+         :ok <-
+           StepSupport.publish_direct_uploads(
+             package_context.storage_adapter,
+             package_context.bucket,
+             Enum.map(files, & &1["key"]),
+             package_context.region
+           ) do
       packaged =
         packaged_variant(
           files,

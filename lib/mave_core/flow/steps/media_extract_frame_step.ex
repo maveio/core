@@ -318,24 +318,31 @@ defmodule MaveCore.Flow.Steps.MediaExtractFrameStep do
   end
 
   defp verify_booster_frame(booster_context, timing, role, codec) do
-    case booster_context.storage_adapter.object_info(
-           booster_context.bucket,
-           booster_context.key,
-           booster_context.region
-         ) do
-      {:ok, %{size_bytes: size_bytes}} when is_integer(size_bytes) and size_bytes > 0 ->
-        report_booster_completed(booster_context, timing, role, codec, size_bytes)
+    with {:ok, %{size_bytes: size_bytes}} when is_integer(size_bytes) and size_bytes > 0 <-
+           booster_context.storage_adapter.object_info(
+             booster_context.bucket,
+             booster_context.key,
+             booster_context.region
+           ),
+         :ok <-
+           StepSupport.publish_direct_uploads(
+             booster_context.storage_adapter,
+             booster_context.bucket,
+             [booster_context.key],
+             booster_context.region
+           ) do
+      report_booster_completed(booster_context, timing, role, codec, size_bytes)
 
-        metadata =
-          %{
-            "encoding_booster" => true,
-            "encoding_booster_elapsed_ms" => Map.get(timing, :elapsed_ms, 0)
-          }
-          |> maybe_put_booster_instance(timing)
+      metadata =
+        %{
+          "encoding_booster" => true,
+          "encoding_booster_elapsed_ms" => Map.get(timing, :elapsed_ms, 0)
+        }
+        |> maybe_put_booster_instance(timing)
 
-        {:ok, %{stored: true, size_bytes: size_bytes, uri: booster_frame_uri(booster_context)},
-         "encoding_booster", metadata}
-
+      {:ok, %{stored: true, size_bytes: size_bytes, uri: booster_frame_uri(booster_context)},
+       "encoding_booster", metadata}
+    else
       {:error, reason} ->
         booster_error({:frame_upload_verification_failed, reason})
 
