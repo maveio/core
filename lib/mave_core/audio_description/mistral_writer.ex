@@ -1,6 +1,8 @@
 defmodule MaveCore.AudioDescription.MistralWriter do
   @moduledoc "Structured narration generation with Mistral Large 4, separate from vision and TTS."
 
+  alias MaveCore.Mistral
+
   def chat_json(system, content, opts) do
     case System.get_env("MISTRAL_API_KEY") do
       key when is_binary(key) and key != "" -> request(system, content, opts, key)
@@ -31,11 +33,12 @@ defmodule MaveCore.AudioDescription.MistralWriter do
 
     response =
       Req.new(
-        url: "https://api.mistral.ai/v1/chat/completions",
+        url: Mistral.url("chat/completions"),
         method: :post,
         json: body,
         headers: [{"authorization", "Bearer #{key}"}],
         receive_timeout: 300_000,
+        redirect: false,
         retry: :transient,
         max_retries: 2
       )

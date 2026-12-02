@@ -3,7 +3,6 @@ defmodule MaveCore.Transcription.MistralTranslator do
 
   alias MaveCore.Transcription.Vocabulary
 
-  @endpoint "https://api.mistral.ai/v1/chat/completions"
   @default_model "mistral-medium-latest"
   @segment_batch_size 10
   @text_chunk_max_chars 12_000
@@ -195,12 +194,13 @@ defmodule MaveCore.Transcription.MistralTranslator do
       json: body,
       finch: [pool_timeout: @pool_timeout_ms],
       receive_timeout: @receive_timeout_ms,
+      redirect: false,
       retry: :transient,
       max_retries: 3
     ]
 
     request =
-      Req.new([url: @endpoint, method: :post] ++ options)
+      Req.new([url: MaveCore.Mistral.url("chat/completions"), method: :post] ++ options)
       |> MaveCore.Usage.attach(opts[:usage_context], %{
         provider: "mistral",
         model: body["model"],

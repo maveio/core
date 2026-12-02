@@ -83,6 +83,11 @@ volumes, and `.env`. Do not switch startup paths to upgrade an existing install.
 The instructions below describe that original scripted path; quickstart users
 run Compose from the repository root instead.
 
+An application embedding Core can select Mistral's inference region with
+`config :mave_core, :mistral_region, :eu` or `:us`. The default is `:global`.
+Check [Mistral's regional inference documentation](https://docs.mistral.ai/inference/regional-inference)
+for model availability and pricing.
+
 ## Install
 
 Requirements: Docker with Compose v2 on Linux or macOS, `openssl`, and `lsof`
