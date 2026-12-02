@@ -129,7 +129,7 @@ defmodule MaveCore.Playback.StoragePolicyTest do
       send_resp(conn, 400, "")
     end)
 
-    assert_sync_failure_keeps_transaction_usable(space)
+    assert_sync_failure_keeps_transaction_usable(space, {:bucket_policy_failed, 400})
   end
 
   test "a failed protected bucket sync preserves private prefixes and the caller's transaction",
@@ -150,14 +150,18 @@ defmodule MaveCore.Playback.StoragePolicyTest do
       send_resp(conn, 400, "")
     end)
 
-    assert_sync_failure_keeps_transaction_usable(space)
+    assert_sync_failure_keeps_transaction_usable(
+      space,
+      {:playback_policy_sync_failed, {:bucket_policy_failed, 400}}
+    )
+
     assert Repo.reload!(private).playback_status == :private
   end
 
-  defp assert_sync_failure_keeps_transaction_usable(space) do
+  defp assert_sync_failure_keeps_transaction_usable(space, expected) do
     assert {:ok, updated} =
              Repo.transaction(fn ->
-               assert {:error, {:bucket_policy_failed, 400}} =
+               assert {:error, ^expected} =
                         StoragePolicy.sync_space_domain_cors(space, Minio)
 
                space

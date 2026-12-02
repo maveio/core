@@ -1152,6 +1152,17 @@ defmodule MaveCore.Media.Storage do
   def set_object_visibility(_bucket, _key, _visibility, _storage_profile),
     do: {:error, :invalid_object_visibility}
 
+  @doc "Reads an object's ACL document without fetching the object."
+  def get_object_acl(bucket, key, storage_profile) do
+    encoded_key = URI.encode(key, &(URI.char_unreserved?(&1) or &1 == ?/))
+
+    case Req.get(build_req(bucket, storage_profile), url: "/#{encoded_key}?acl", raw: true) do
+      {:ok, %{status: 200, body: body}} when is_binary(body) -> {:ok, body}
+      {:ok, %{status: status}} -> {:error, {:object_acl_read_failed, status}}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
   defp do_update_embed_visibility(
          cache_space,
          space_hash,

@@ -23,14 +23,17 @@ defmodule MaveCore.Flow.Steps.StorageEnsureSpaceBucketStep do
 
       case storage_adapter.ensure_bucket(bucket, region) do
         :ok ->
-          :ok = Spaces.sync_bucket_access_for_space_hash(normalized_space_hash, region)
-
-          {:ok,
-           %{
-             "bucket" => bucket,
-             "space_hash" => normalized_space_hash,
-             "region" => region
-           }, []}
+          with :ok <-
+                 Spaces.sync_bucket_access_for_space_hash(normalized_space_hash, region,
+                   require_playback_policy: true
+                 ) do
+            {:ok,
+             %{
+               "bucket" => bucket,
+               "space_hash" => normalized_space_hash,
+               "region" => region
+             }, []}
+          end
 
         {:error, reason} ->
           {:error, {:ensure_bucket_failed, reason}}

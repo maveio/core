@@ -46,17 +46,9 @@ defmodule MaveCore.Playback do
 
   def validate_visibility(_space, _visibility), do: {:error, :invalid_visibility}
 
-  # Creation holds the space lock. Synchronize storage before allowing uploads.
-  def initialize_visibility(embed, visibility) when visibility in [:public, "public"] do
-    module = adapter()
-
-    if module && Code.ensure_loaded?(module) &&
-         function_exported?(module, :register_public_embed, 1) do
-      with :ok <- module.register_public_embed(Repo.preload(embed, :space)), do: {:ok, embed}
-    else
-      {:ok, embed}
-    end
-  end
+  # Creation holds the space lock. Finish storage protection before allowing uploads.
+  def initialize_visibility(embed, visibility) when visibility in [:public, "public"],
+    do: {:ok, embed}
 
   def initialize_visibility(embed, visibility) when visibility in [:private, "private"] do
     embed = Repo.preload(embed, [:space, :asset])
@@ -65,6 +57,18 @@ defmodule MaveCore.Playback do
       embed
       |> Ecto.Changeset.change(playback_visibility: :private, playback_status: :private)
       |> Repo.update()
+    end
+  end
+
+  @doc false
+  def revoke_public_access(deleted) do
+    module = adapter()
+
+    if module && Code.ensure_loaded?(module) &&
+         function_exported?(module, :revoke_public_access, 1) do
+      module.revoke_public_access(deleted)
+    else
+      :ok
     end
   end
 

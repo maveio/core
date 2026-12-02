@@ -19,10 +19,24 @@ defmodule MaveCore.Workers.AccountDeletionWorkerTest do
     def enqueue_deleted_space_cleanup(_space), do: {:error, :cleanup_unavailable}
   end
 
+  defmodule Playback do
+    def revoke_public_access(%Space{deleted_at: %DateTime{}, hash: hash}) do
+      send(self(), {:revoked, hash})
+      :ok
+    end
+  end
+
   setup do
     original = Application.get_env(:mave_core, :storage_module)
+    original_playback = Application.get_env(:mave_core, :playback_adapter)
     Application.put_env(:mave_core, :storage_module, Storage)
-    on_exit(fn -> Application.put_env(:mave_core, :storage_module, original) end)
+    Application.put_env(:mave_core, :playback_adapter, Playback)
+
+    on_exit(fn ->
+      Application.put_env(:mave_core, :storage_module, original)
+      Application.put_env(:mave_core, :playback_adapter, original_playback)
+    end)
+
     :ok
   end
 
@@ -40,6 +54,7 @@ defmodule MaveCore.Workers.AccountDeletionWorkerTest do
              end)
 
     refute_received {:protected, _}
+    refute_received {:revoked, _}
     assert Repo.get!(Space, space.id).deleted_at
 
     job =
@@ -51,10 +66,12 @@ defmodule MaveCore.Workers.AccountDeletionWorkerTest do
       )
 
     assert {:snooze, 1} = AccountDeletionWorker.perform(job)
+    assert_received {:revoked, _}
     for _ <- 1..20, do: assert_received({:protected, _})
     refute_received {:protected, _}
 
     assert :ok = AccountDeletionWorker.perform(Repo.reload!(job))
+    refute_received {:revoked, _}
     assert_received {:protected, _}
     refute_received {:protected, _}
     assert :ok = AccountDeletionWorker.perform(Repo.reload!(job))

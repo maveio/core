@@ -117,8 +117,8 @@ defmodule MaveCore.Embeds do
                archived: archived
              })
              |> Repo.insert(),
-           :ok <- maybe_attach_to_parent(embed, current_space.id, parent_folder_id),
-           {:ok, embed} <- MaveCore.Playback.initialize_visibility(embed, visibility) do
+           {:ok, embed} <- MaveCore.Playback.initialize_visibility(embed, visibility),
+           :ok <- maybe_attach_to_parent(embed, current_space.id, parent_folder_id) do
         preload_embed(embed)
       else
         {:error, %Changeset{} = changeset} -> Repo.rollback(changeset)
@@ -2708,11 +2708,19 @@ defmodule MaveCore.Embeds do
   defp maybe_toggle_collection_tree(_embed, _archived, _now), do: :ok
 
   defp delete_embed_record!(%Embed{type: :video} = embed) do
+    space = Repo.one!(from(s in Space, where: s.id == ^embed.space_id, lock: "FOR UPDATE"))
+    embed = %{embed | space: space}
     cancel_video_embed_runs!(embed)
 
-    embed
-    |> Embed.changeset(%{deleted_at: now_utc()})
-    |> Repo.update!()
+    deleted =
+      embed
+      |> Embed.changeset(%{deleted_at: now_utc()})
+      |> Repo.update!()
+
+    case MaveCore.Playback.revoke_public_access(deleted) do
+      :ok -> deleted
+      {:error, reason} -> Repo.rollback(reason)
+    end
   end
 
   defp delete_embed_record!(%Embed{type: :collection} = embed) do
