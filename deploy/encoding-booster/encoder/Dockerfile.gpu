@@ -1,3 +1,5 @@
+ARG FFMPEG_VERSION=9.1
+
 FROM golang:1.27.3-alpine3.23 AS app-build
 
 WORKDIR /src
@@ -22,8 +24,8 @@ RUN cc -O2 -Wall -Wextra -Werror -D_FORTIFY_SOURCE=2 -fstack-protector-strong \
     && cc -O2 -Wall -Wextra -Werror -fPIC -shared /src/network.c -pthread -o /mave-media-network.so
 
 FROM ubuntu:24.04 AS ffmpeg-build
-ARG FFMPEG_VERSION=9.0.2
-ARG FFMPEG_SHA256=8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e
+ARG FFMPEG_VERSION
+ARG FFMPEG_SHA256=1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433
 # Keep Ubuntu 24.04's NVIDIA SDK headers so the driver baseline does not change.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -53,6 +55,7 @@ RUN curl --http1.1 --retry 5 --retry-all-errors --retry-delay 2 \
     && cp ffbuild/config.mak config.h /opt/ffmpeg/share/source/
 
 FROM ubuntu:24.04
+ARG FFMPEG_VERSION
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PATH="/opt/ffmpeg/bin:${PATH}" \
@@ -72,8 +75,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
 
 COPY --from=ffmpeg-build /opt/ffmpeg /opt/ffmpeg
-RUN ffmpeg -version | grep 'ffmpeg version 9.0.2' \
-    && ffprobe -version | grep 'ffprobe version 9.0.2' \
+RUN ffmpeg -version | grep -Fq "ffmpeg version ${FFMPEG_VERSION}" \
+    && ffprobe -version | grep -Fq "ffprobe version ${FFMPEG_VERSION}" \
     && ffmpeg -hide_banner -encoders 2>&1 | grep -q h264_nvenc \
     && ffmpeg -hide_banner -encoders 2>&1 | grep -q hevc_nvenc \
     && ffmpeg -hide_banner -encoders 2>&1 | grep -q av1_nvenc \

@@ -1,3 +1,5 @@
+ARG FFMPEG_VERSION=9.1
+
 FROM golang:1.27.3-alpine3.23 AS app-build
 WORKDIR /src
 COPY go.mod *.go ./
@@ -21,8 +23,8 @@ RUN cc -O2 -Wall -Wextra -Werror -D_FORTIFY_SOURCE=2 -fstack-protector-strong \
     && cc -O2 -Wall -Wextra -Werror -fPIC -shared /src/network.c -pthread -o /mave-media-network.so
 
 FROM alpine:3.23 AS ffmpeg-build
-ARG FFMPEG_VERSION=9.0.2
-ARG FFMPEG_SHA256=8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e
+ARG FFMPEG_VERSION
+ARG FFMPEG_SHA256=1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433
 RUN apk add --no-cache \
       build-base \
       curl \
@@ -64,6 +66,8 @@ RUN curl --http1.1 --retry 5 --retry-all-errors --retry-delay 2 \
     && make install
 
 FROM alpine:3.23
+ARG FFMPEG_VERSION
+
 RUN apk add --no-cache \
       ca-certificates \
       libdav1d \
@@ -84,7 +88,7 @@ RUN apk add --no-cache \
 COPY --from=ffmpeg-build /opt/ffmpeg /opt/ffmpeg
 ENV PATH="/opt/ffmpeg/bin:${PATH}"
 RUN command -v ffmpeg | grep -q '^/opt/ffmpeg/bin/ffmpeg$' \
-    && ffmpeg -version 2>&1 | grep -q "ffmpeg version 9.0.2" \
+    && ffmpeg -version | grep -Fq "ffmpeg version ${FFMPEG_VERSION}" \
     && ffmpeg -hide_banner -decoders 2>&1 | grep -q libdav1d \
     && ffmpeg -hide_banner -encoders 2>&1 | grep -q libmp3lame \
     && ffmpeg -hide_banner -encoders 2>&1 | grep -q libwebp \

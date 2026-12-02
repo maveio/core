@@ -116,10 +116,19 @@ docker compose -f docker-compose.yml --project-name mave-core-dev stop postgres 
 
 If you use the Compose `app` service for container-based development, it builds
 the Dockerfile's `development` target, which includes Debian's FFmpeg and FFprobe
-with H.264 encoding support. Rebuild it with `docker compose -f docker-compose.yml up -d --build app`
+with H.264 and WebP encoding support. Rebuild it with `docker compose -f docker-compose.yml up -d --build app`
 after changing the Dockerfile. Media tools are part of the image and survive
 container recreation; no manual installation inside a running container is needed.
 The production `final` target keeps its separately built, pinned FFmpeg version.
+
+For media tests on the host, use an FFmpeg build with the `libwebp` encoder.
+Some package builds provide WebP decoding only. Check the FFmpeg on your test
+`PATH` by encoding a frame:
+
+```sh
+ffmpeg -hide_banner -loglevel error -f lavfi -i color=s=16x16 \
+  -frames:v 1 -c:v libwebp -f null -
+```
 
 The Dockerfile also exposes `builder_base` (toolchain and compiled sandbox) and
 `runtime_base` (FFmpeg, sandbox and runtime libraries) for applications embedding

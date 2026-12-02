@@ -163,7 +163,7 @@ quarantine-only publication policy needs a separate coordinated change to upload
 ACLs, signed source access, manifests and browser behavior. Keep media on a
 separate origin from authenticated application pages.
 
-Core's release image and both CPU/GPU encoders pin FFmpeg 9.0.2. Core verifies
+Core's release image and both CPU/GPU encoders pin FFmpeg 9.1. Core verifies
 the upstream release signer; the encoder images pin the checksum of that verified
 archive. Development images use their distribution's patched packages.
 Rebuild and roll out images when FFmpeg, decoder libraries, kernels or GPU drivers
