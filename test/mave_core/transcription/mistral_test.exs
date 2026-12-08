@@ -39,6 +39,9 @@ defmodule MaveCore.Transcription.MistralTest do
             status when is_integer(status) ->
               {request, Req.Response.new(status: status, body: %{"error" => "provider failure"})}
 
+            %{} = body when not is_exception(body) ->
+              {request, Req.Response.new(status: 200, body: body)}
+
             exception ->
               {request, exception}
           end
@@ -195,6 +198,53 @@ defmodule MaveCore.Transcription.MistralTest do
     assert length(Map.fetch!(result, :words)) == 2
     assert [%{text: "Hello world", start: start_time, end: 2.0}] = result.segments
     assert start_time == 0.0
+  end
+
+  test "requests speech segments when incomplete word timings would flatten a long pause" do
+    Req.default_options(adapter: RetryAdapter)
+
+    text = "Before the pause. After the pause."
+
+    Process.put(:mistral_responses, [
+      %{
+        "text" => text,
+        "segments" => [
+          %{"text" => "Before", "start" => 3.0, "end" => 3.4},
+          %{"text" => "pause.", "start" => 4.1, "end" => 4.8},
+          %{"text" => "After", "start" => 125.0, "end" => 125.4},
+          %{"text" => "pause.", "start" => 126.0, "end" => 126.8}
+        ]
+      },
+      %{
+        "text" => text,
+        "segments" => [
+          %{"text" => "Before the pause.", "start" => 3.0, "end" => 4.8},
+          %{"text" => "After the pause.", "start" => 125.0, "end" => 126.8}
+        ]
+      }
+    ])
+
+    assert {:ok, transcription} = Mistral.transcribe_url("https://example.com/audio.mp3")
+    assert_receive {:retry_request, word_request}
+    assert_receive {:retry_request, segment_request}
+    assert Jason.decode!(word_request.body)["timestamp_granularities"] == ["word"]
+    assert Jason.decode!(segment_request.body)["timestamp_granularities"] == ["segment"]
+
+    assert [%{start: 3.0, text: "Before the pause."}, %{start: 125.0, text: "After the pause."}] =
+             SubtitleCues.from_transcription(transcription, 130.0)
+  end
+
+  test "returns an error when the provider cannot supply timestamps" do
+    Req.default_options(adapter: RetryAdapter)
+    body = %{"text" => "Speech without timings", "segments" => []}
+    Process.put(:mistral_responses, [body, body])
+
+    assert {:error, :missing_transcription_timestamps} = Mistral.transcribe("synthetic audio")
+    assert_receive {:retry_request, word_request}
+    assert_receive {:retry_request, segment_request}
+    assert IO.iodata_to_binary(word_request.body) =~ "granularities\"\r\n\r\nword"
+    assert IO.iodata_to_binary(segment_request.body) =~ "granularities\"\r\n\r\nsegment"
+    refute_receive {:mistral_request, _}
   end
 
   test "recorded word-granularity response preserves every provider timestamp" do
