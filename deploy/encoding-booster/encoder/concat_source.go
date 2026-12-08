@@ -81,7 +81,7 @@ func downloadConcatSources(ctx context.Context, request concatRequest, work stri
 		paths = append(paths, path)
 	}
 	manifest := filepath.Join(work, "inputs.ffconcat")
-	if err := os.WriteFile(manifest, []byte(concatManifest(paths)), 0600); err != nil {
+	if err := os.WriteFile(manifest, []byte(concatManifest(paths, request.InputDurationsSeconds)), 0600); err != nil {
 		return concatSources{err: errors.New("could not write local concat manifest")}
 	}
 	return concatSources{manifest: manifest, frames: totalFrames}
@@ -91,7 +91,7 @@ func validateConcatChunk(ctx context.Context, path, work string) (int64, error) 
 	// Use the same demuxer and automatic bitstream conversion as the final
 	// concat. Plain MP4 stream-copy can miss malformed NAL units in later packets.
 	manifest := filepath.Join(work, "validate.ffconcat")
-	if err := os.WriteFile(manifest, []byte(concatManifest([]string{path})), 0600); err != nil {
+	if err := os.WriteFile(manifest, []byte(concatManifest([]string{path}, nil)), 0600); err != nil {
 		return 0, err
 	}
 	command := mediaCommand(ctx, ffmpegExecutable,

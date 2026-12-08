@@ -539,7 +539,11 @@ defmodule MaveCore.EncodingBooster do
          :ok <- ensure_ready(profile, endpoint, headers),
          payload <-
            %{"input_urls" => input_urls, "output_upload" => output_upload}
-           |> maybe_put_payload_value("input_referer", Keyword.get(opts, :input_referer)),
+           |> maybe_put_payload_value("input_referer", Keyword.get(opts, :input_referer))
+           |> maybe_put_payload_value(
+             "input_durations_seconds",
+             Keyword.get(opts, :input_durations_seconds)
+           ),
          {:ok, request_options} <-
            storage_request_options(
              profile,

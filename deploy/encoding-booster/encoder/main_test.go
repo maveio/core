@@ -805,7 +805,7 @@ func TestConcatUsesRemoteInputsAndPipedOutput(t *testing.T) {
 	if !strings.Contains(joined, "-f concat") || !strings.Contains(joined, "-i pipe:0") || !strings.Contains(joined, "-f mp4 pipe:1") {
 		t.Fatalf("unexpected concat arguments: %v", args)
 	}
-	manifest := concatManifest(request.InputURLs)
+	manifest := concatManifest(request.InputURLs, nil)
 	for _, inputURL := range request.InputURLs {
 		if !strings.Contains(manifest, inputURL) {
 			t.Fatalf("manifest does not contain %q: %s", inputURL, manifest)

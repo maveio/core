@@ -81,11 +81,11 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeH264LadderStepTest do
        }}
     end
 
-    def concat_to_storage(input_urls, output_upload, _options) do
+    def concat_to_storage(input_urls, output_upload, options) do
       config = Application.fetch_env!(:mave_core, :encoding_booster_adapter_stub)
       fixture_path = Keyword.fetch!(config, :fixture_path)
       owner = Keyword.fetch!(config, :owner)
-      send(owner, {:encoding_booster_concat, input_urls})
+      send(owner, {:encoding_booster_concat, input_urls, options[:input_durations_seconds]})
 
       if error = Keyword.get(config, :concat_error) do
         {:error, error}
@@ -247,7 +247,7 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeH264LadderStepTest do
       assert {second_options[:start_seconds], second_options[:duration_seconds]} == {2.0, 2.0}
       assert {third_options[:start_seconds], third_options[:duration_seconds]} == {4.0, 1.0}
 
-      assert_receive {:encoding_booster_concat, input_paths}
+      assert_receive {:encoding_booster_concat, input_paths, [2.0, 2.0, 1.0]}
       assert length(input_paths) == 3
 
       _ = File.rm_rf(tmp_dir)
@@ -327,8 +327,9 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeH264LadderStepTest do
       end
 
       for _ <- 0..2, do: assert_receive({:encoding_booster_request, _, _})
-      assert_receive {:encoding_booster_concat, urls}
+      assert_receive {:encoding_booster_concat, urls, durations}
       assert length(urls) == 3
+      assert durations == [2.0, 2.0, 1.0]
 
       Application.put_env(:mave_core, :encoding_booster_adapter_stub, config)
       assert {:ok, _, _} = MediaTranscodeH264LadderStep.run(step, context)
@@ -339,7 +340,7 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeH264LadderStepTest do
       end
 
       refute_receive {:encoding_booster_request, _, _}
-      assert_receive {:encoding_booster_concat, ^urls}
+      assert_receive {:encoding_booster_concat, ^urls, ^durations}
     end
   end
 

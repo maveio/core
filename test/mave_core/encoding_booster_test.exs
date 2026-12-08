@@ -534,6 +534,7 @@ defmodule MaveCore.EncodingBoosterTest do
                "https://storage.example/chunk-2.mp4"
              ]
 
+      assert payload["input_durations_seconds"] == [120.0, 43.125]
       assert payload["output_upload"] == output_upload
 
       send_resp(
@@ -549,7 +550,8 @@ defmodule MaveCore.EncodingBoosterTest do
                  "https://storage.example/chunk-1.mp4",
                  "https://storage.example/chunk-2.mp4"
                ],
-               output_upload
+               output_upload,
+               input_durations_seconds: [120.0, 43.125]
              )
   end
 
