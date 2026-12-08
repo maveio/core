@@ -26,6 +26,9 @@ defmodule MaveCore.Transcription.SubtitleCues do
 
   def build(_segments), do: []
 
+  @doc false
+  def usable_word_timings?(entries, text), do: timed_words(entries, text) != []
+
   def from_transcription(transcription, duration \\ nil) do
     cues =
       case timed_words(get(transcription, :words), get(transcription, :text)) do

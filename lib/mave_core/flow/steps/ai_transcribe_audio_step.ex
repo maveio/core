@@ -305,6 +305,9 @@ defmodule MaveCore.Flow.Steps.AiTranscribeAudioStep do
       {:ok, transcription} ->
         {:ok, transcription, "url"}
 
+      {:error, :missing_transcription_timestamps} = error ->
+        error
+
       {:error, _reason} ->
         with {:ok, audio_body} <- fetch_audio_body(storage_adapter, bucket, audio_key, region),
              {:ok, transcription} <- transcription_provider.transcribe(audio_body, opts) do

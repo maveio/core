@@ -1,37 +1,44 @@
 defmodule MaveCore.Transcription.Mistral do
   @moduledoc false
 
-  alias MaveCore.Transcription.Vocabulary
+  alias MaveCore.Transcription.{SubtitleCues, Vocabulary}
 
   @default_model "voxtral-mini-2602"
   @pool_timeout_ms 30_000
   @receive_timeout_ms 30 * 60 * 1000
 
   def transcribe(audio_body, opts \\ []) when is_binary(audio_body) do
-    model = transcription_model()
-    granularity = timestamp_granularity(model, opts)
-
-    with {:ok, api_key} <- fetch_api_key(),
-         {:ok, response} <- request_transcription(audio_body, api_key, opts, model, granularity),
-         {:ok, transcription} <- normalize_response(response.body, granularity) do
-      {:ok, transcription}
-    else
-      {:error, _reason} = error ->
-        error
-    end
+    transcribe_with(opts, fn api_key, model, granularity ->
+      request_transcription(audio_body, api_key, opts, model, granularity)
+    end)
   end
 
   def transcribe_url(file_url, opts \\ []) when is_binary(file_url) do
-    model = transcription_model()
-    granularity = timestamp_granularity(model, opts)
+    transcribe_with(opts, fn api_key, model, granularity ->
+      request_transcription_url(file_url, api_key, model, granularity, opts)
+    end)
+  end
 
-    with {:ok, api_key} <- fetch_api_key(),
-         {:ok, response} <- request_transcription_url(file_url, api_key, model, granularity, opts),
-         {:ok, transcription} <- normalize_response(response.body, granularity) do
-      {:ok, transcription}
-    else
-      {:error, _reason} = error ->
-        error
+  defp transcribe_with(opts, request) do
+    model = transcription_model()
+
+    with {:ok, api_key} <- fetch_api_key() do
+      request_timed_transcription(
+        &request.(api_key, model, &1),
+        timestamp_granularity(model, opts)
+      )
+    end
+  end
+
+  defp request_timed_transcription(request, granularity) do
+    with {:ok, response} <- request.(granularity) do
+      case normalize_response(response.body, granularity) do
+        {:error, :missing_transcription_timestamps} when granularity == "word" ->
+          request_timed_transcription(request, "segment")
+
+        result ->
+          result
+      end
     end
   end
 
@@ -135,28 +142,40 @@ defmodule MaveCore.Transcription.Mistral do
   end
 
   defp normalize_response(%{"text" => text} = body, granularity) when is_binary(text) do
-    segments = normalize_segments(Map.get(body, "segments", []))
-    words = response_words(body, granularity)
+    transcription = %{
+      text: String.trim(text),
+      language: normalize_language(Map.get(body, "language")),
+      segments: normalize_segments(body["segments"]),
+      words: response_words(body, granularity)
+    }
 
-    # With word granularity, Mistral can put individual words in `segments`.
-    # Keep a full-text fallback envelope instead of exposing one-word cues.
-    segments =
-      if granularity == "word" and words != [] and not match?([_ | _], body["words"]) do
-        [%{start: hd(words).start, end: List.last(words).end, text: String.trim(text)}]
-      else
-        segments
-      end
-
-    {:ok,
-     %{
-       text: String.trim(text),
-       language: normalize_language(Map.get(body, "language")),
-       segments: segments,
-       words: words
-     }}
+    validate_timings(transcription, granularity == "word" and not match?([_ | _], body["words"]))
   end
 
   defp normalize_response(body, _granularity), do: {:error, {:mistral_invalid_response, body}}
+
+  # With word granularity, the provider can put word timings in `segments`.
+  # Only keep the summary envelope for callers that also have usable word timings.
+  defp validate_timings(%{text: text, words: [_ | _] = words} = transcription, true) do
+    if SubtitleCues.usable_word_timings?(words, text) do
+      segment = %{start: hd(words).start, end: List.last(words).end, text: text}
+      {:ok, %{transcription | segments: [segment]}}
+    else
+      {:error, :missing_transcription_timestamps}
+    end
+  end
+
+  defp validate_timings(%{text: "", words: []} = transcription, _word_segments?),
+    do: {:ok, transcription}
+
+  defp validate_timings(%{segments: [_ | _]} = transcription, _word_segments?),
+    do: {:ok, transcription}
+
+  defp validate_timings(%{text: text, words: words} = transcription, _word_segments?) do
+    if SubtitleCues.usable_word_timings?(words, text),
+      do: {:ok, transcription},
+      else: {:error, :missing_transcription_timestamps}
+  end
 
   defp response_words(body, granularity) do
     entries =
@@ -197,7 +216,8 @@ defmodule MaveCore.Transcription.Mistral do
       }
     end)
     |> Enum.filter(fn segment ->
-      is_number(segment.start) and is_number(segment.end) and segment.text != ""
+      is_number(segment.start) and is_number(segment.end) and segment.start >= 0 and
+        segment.end > segment.start and segment.text != ""
     end)
   end
 
