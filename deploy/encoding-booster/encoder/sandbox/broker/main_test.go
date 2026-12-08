@@ -236,6 +236,28 @@ func TestPrepareKeepsSecretsOutOfParserArgumentsAndConcat(t *testing.T) {
 	}
 }
 
+func TestManifestPreservesOnlyValidPlannedDurations(t *testing.T) {
+	broker := newBroker()
+	file := "file '/scratch/input.mp4'\n"
+	manifest := "ffconcat version 1.0\n" + file + "duration 600.000000\n" + file + "duration 1.360000\n"
+	output, err := broker.manifest([]byte(manifest), nil)
+	if err != nil || string(output) != manifest {
+		t.Fatalf("planned durations did not survive the broker: %q, %v", output, err)
+	}
+
+	for _, invalid := range []string{
+		"duration 1.000000\n",
+		file + "duration 0.000000\n",
+		file + "duration 604800.000001\n",
+		file + "duration 1.000000 extra\n",
+		file + "duration 1.000000\nduration 2.000000\n",
+	} {
+		if _, err := broker.manifest([]byte(invalid), nil); err == nil {
+			t.Errorf("accepted invalid duration directive: %q", invalid)
+		}
+	}
+}
+
 func TestProxyRejectsMutationAndHeaderInjection(t *testing.T) {
 	b := newBroker()
 	_, _ = b.add("http://never.invalid/", nil)

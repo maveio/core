@@ -37,6 +37,7 @@ type broker struct {
 }
 
 var byteRange = regexp.MustCompile(`^bytes=[0-9]+-[0-9]*$`)
+var concatDuration = regexp.MustCompile(`^[0-9]{1,6}\.[0-9]{6}$`)
 
 func newBroker() *broker {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
@@ -165,11 +166,22 @@ func remote(value string) bool {
 // Unknown directives fail closed rather than exposing their URLs to the parser.
 func (b *broker) manifest(body []byte, headers http.Header) ([]byte, error) {
 	var output bytes.Buffer
+	canSetDuration := false
 	scanner := bufio.NewScanner(bytes.NewReader(body))
 	for scanner.Scan() {
 		line := scanner.Text()
 		if line == "" || line == "ffconcat version 1.0" {
 			fmt.Fprintln(&output, line)
+			continue
+		}
+		if value, ok := strings.CutPrefix(line, "duration "); ok {
+			seconds, err := strconv.ParseFloat(value, 64)
+			if !canSetDuration || !concatDuration.MatchString(value) || err != nil ||
+				seconds < 0.000001 || seconds > 604_800 {
+				return nil, errors.New("invalid media concat duration")
+			}
+			fmt.Fprintln(&output, line)
+			canSetDuration = false
 			continue
 		}
 		if !strings.HasPrefix(line, "file '") || !strings.HasSuffix(line, "'") {
@@ -193,6 +205,7 @@ func (b *broker) manifest(body []byte, headers http.Header) ([]byte, error) {
 			return nil, errors.New("media concat path must be absolute")
 		}
 		fmt.Fprintf(&output, "file '%s'\n", strings.ReplaceAll(path, "'", "'\\''"))
+		canSetDuration = true
 	}
 	return output.Bytes(), scanner.Err()
 }
