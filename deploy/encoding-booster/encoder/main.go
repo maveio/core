@@ -1782,15 +1782,18 @@ func concatFFmpegArgs(request concatRequest) []string {
 		"-f", "concat", "-safe", "0", "-i", "pipe:0",
 		"-map", "0:v:0", "-map", "0:a?", "-c:v", "copy",
 	)
+	movFlags := "frag_keyframe+empty_moov+default_base_moof"
 	if request.InputDurationsSeconds != nil {
 		// At the planned cuts, adjacent AAC chunks can overlap due to encoder padding.
 		// Trim that overlap before muxing the continuous audio track.
 		args = append(args, "-af", "aresample=async=1:min_hard_comp=0.001:first_pts=0", "-c:a", "aac", "-b:a", "128k")
+		// Record AAC priming in an edit list without shifting the video timeline.
+		movFlags = "frag_keyframe+delay_moov+default_base_moof"
 	} else {
 		args = append(args, "-c:a", "copy")
 	}
 	return append(args,
-		"-movflags", "frag_keyframe+empty_moov+default_base_moof",
+		"-movflags", movFlags,
 		"-frag_duration", videoFragmentDurationMicros,
 		"-f", "mp4", "pipe:1",
 	)

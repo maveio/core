@@ -36,8 +36,9 @@ func TestConcatKeepsVideoAlignedWithSeparateAudio(t *testing.T) {
 	}
 
 	source := filepath.Join(dir, "source.mp4")
-	run("-v", "error", "-f", "lavfi", "-i", "testsrc2=s=160x90:r=25:d=18.4",
-		"-f", "lavfi", "-i", "sine=r=48000:d=18.4",
+	run("-v", "error", "-f", "lavfi", "-i", "color=black:s=160x90:r=25:d=18.4",
+		"-f", "lavfi", "-i", `aevalsrc=if(between(mod(t\,6)\,0.199\,0.319)\,0.7*sin(2*PI*440*t)\,0):s=48000:d=18.4`,
+		"-vf", "drawbox=c=white:t=fill:enable='between(mod(t,6),0.199,0.319)'",
 		"-c:v", "libx264", "-g", "50", "-c:a", "aac", source)
 
 	durations := []float64{6, 6, 6, 0.4}
@@ -63,7 +64,20 @@ func TestConcatKeepsVideoAlignedWithSeparateAudio(t *testing.T) {
 	}
 	joined := filepath.Join(dir, "joined.mp4")
 	write(joined, run(concatArgs...))
-	run("-v", "error", "-xerror", "-i", joined, "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-")
+	markers := string(run("-v", "error", "-xerror", "-i", joined,
+		"-map", "0:v:0", "-vf", "blackdetect=d=0.1,metadata=mode=print:key=lavfi.black_end:file=-",
+		"-map", "0:a:0", "-af", "silencedetect=n=-26dB:d=0.1,ametadata=mode=print:key=lavfi.silence_end:file=-",
+		"-f", "null", "-"))
+	flashes := readTimes(t, markers, "lavfi.black_end=")
+	beeps := readTimes(t, markers, "lavfi.silence_end=")
+	if len(flashes) != len(durations) || len(beeps) != len(durations) {
+		t.Fatalf("missing MP4 sync markers: flashes %v, beeps %v", flashes, beeps)
+	}
+	for index := range flashes {
+		if math.Abs(flashes[index]-beeps[index]) > 0.01 {
+			t.Errorf("MP4 marker %d: flash at %.3fs and beep at %.3fs", index, flashes[index], beeps[index])
+		}
+	}
 
 	videoDir, audioDir := filepath.Join(dir, "video"), filepath.Join(dir, "audio")
 	for _, path := range []string{videoDir, audioDir} {
@@ -81,9 +95,8 @@ func TestConcatKeepsVideoAlignedWithSeparateAudio(t *testing.T) {
 	var expectedEnd float64
 	for index, duration := range durations {
 		expectedEnd += duration
-		// AAC encoder delay and packet rounding can add a small fixed offset.
-		// The separate tracks must stay within that tolerance at every cut.
-		if math.Abs(video[index]-expectedEnd) > 0.05 || math.Abs(video[index]-audio[index]) > 0.05 {
+		// Audio segment cuts are rounded to AAC packet boundaries.
+		if math.Abs(video[index]-expectedEnd) > 0.001 || math.Abs(video[index]-audio[index]) > 0.05 {
 			t.Errorf("segment %d ends at %.3fs for video and %.3fs for audio, want %.3fs", index, video[index], audio[index], expectedEnd)
 		}
 	}
@@ -95,17 +108,26 @@ func playlistSegmentEnds(t *testing.T, path string) []float64 {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var ends []float64
+	durations := readTimes(t, string(playlist), "#EXTINF:")
 	var end float64
-	for _, line := range strings.Split(string(playlist), "\n") {
-		if value, ok := strings.CutPrefix(line, "#EXTINF:"); ok {
+	for index, duration := range durations {
+		end += duration
+		durations[index] = end
+	}
+	return durations
+}
+
+func readTimes(t *testing.T, data, prefix string) []float64 {
+	t.Helper()
+	var times []float64
+	for _, line := range strings.Split(data, "\n") {
+		if value, ok := strings.CutPrefix(line, prefix); ok {
 			seconds, err := strconv.ParseFloat(strings.TrimSuffix(value, ","), 64)
 			if err != nil {
 				t.Fatal(err)
 			}
-			end += seconds
-			ends = append(ends, end)
+			times = append(times, seconds)
 		}
 	}
-	return ends
+	return times
 }
