@@ -48,6 +48,12 @@ renditions use durable, deterministic chunk objects and the `/concat` endpoint
 downloads complete chunks to private booster scratch before streaming the joined
 output into a remote multipart destination. Downloads use the trusted source
 client with bounded retries and a combined 16 GiB source limit per request.
+Core supplies each planned source duration to `/concat` so container padding
+cannot shift later video chunks against the separately packaged HLS audio.
+When durations are supplied, the booster copies the video packets and
+re-encodes any embedded AAC tracks to remove overlaps at the cuts.
+Deploy the CPU booster with support for `input_durations_seconds` before
+deploying the Core client that sends it.
 Each chunk must contain valid video packets, and the final packet count must
 equal the sum of the input counts before the multipart upload can complete.
 Chunk validation uses the concat demuxer and rejects FFmpeg error diagnostics

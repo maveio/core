@@ -104,7 +104,11 @@ func TestSparseVideoAudioChunksRemainIntact(t *testing.T) {
 		mu.Unlock()
 		urls = append(urls, storage.URL+name)
 	}
-	result := downloadConcatSources(context.Background(), concatRequest{InputURLs: urls}, dir, maxConcatSourceBytes)
+	concat := concatRequest{
+		InputURLs:             urls,
+		InputDurationsSeconds: []float64{chunkDuration, chunkDuration, chunkDuration},
+	}
+	result := downloadConcatSources(context.Background(), concat, dir, maxConcatSourceBytes)
 	if result.err != nil {
 		command := mediaCommand(context.Background(), ffmpeg, "-hide_banner", "-loglevel", "error", "-xerror", "-f", "concat", "-safe", "0", "-i", filepath.Join(dir, "validate.ffconcat"), "-map", "0:v:0", "-c:v", "copy", "-f", "null", "-")
 		output, commandErr := command.CombinedOutput()
@@ -113,7 +117,7 @@ func TestSparseVideoAudioChunksRemainIntact(t *testing.T) {
 	if result.frames != expectedFrames {
 		t.Fatalf("stored chunks lost frames: got %d, encoded %d", result.frames, expectedFrames)
 	}
-	concatArgs := concatFFmpegArgs(concatRequest{})
+	concatArgs := concatFFmpegArgs(concat)
 	for i, arg := range concatArgs {
 		if arg == "-i" {
 			concatArgs[i+1] = result.manifest

@@ -223,9 +223,10 @@ type hlsUploadEvent struct {
 }
 
 type concatRequest struct {
-	InputURLs    []string        `json:"input_urls"`
-	InputReferer string          `json:"input_referer,omitempty"`
-	OutputUpload multipartUpload `json:"output_upload"`
+	InputURLs             []string        `json:"input_urls"`
+	InputDurationsSeconds []float64       `json:"input_durations_seconds,omitempty"`
+	InputReferer          string          `json:"input_referer,omitempty"`
+	OutputUpload          multipartUpload `json:"output_upload"`
 }
 
 type transferRequest struct {
@@ -334,6 +335,14 @@ func publicSourceHTTPClient(host string, selectedIP string) (*http.Client, error
 func (request *concatRequest) validate() error {
 	if len(request.InputURLs) < 2 || len(request.InputURLs) > 64 {
 		return errors.New("input_urls must contain between 2 and 64 URLs")
+	}
+	if request.InputDurationsSeconds != nil && len(request.InputDurationsSeconds) != len(request.InputURLs) {
+		return errors.New("input_durations_seconds must contain one duration per input URL")
+	}
+	for _, seconds := range request.InputDurationsSeconds {
+		if !(seconds >= 0.000001 && seconds <= 604_800) {
+			return errors.New("input_durations_seconds values must be between 0.000001 and 604800 seconds")
+		}
 	}
 	for _, inputURL := range request.InputURLs {
 		parsed, err := url.ParseRequestURI(inputURL)
@@ -1768,23 +1777,36 @@ func concatFFmpegArgs(request concatRequest) []string {
 	if request.InputReferer != "" {
 		args = append(args, "-headers", "Referer: "+request.InputReferer+"\r\n")
 	}
-	return append(args,
+	args = append(args,
 		"-protocol_whitelist", "file,http,https,tcp,tls,crypto,pipe",
 		"-f", "concat", "-safe", "0", "-i", "pipe:0",
-		"-map", "0:v:0", "-map", "0:a?", "-c", "copy",
+		"-map", "0:v:0", "-map", "0:a?", "-c:v", "copy",
+	)
+	if request.InputDurationsSeconds != nil {
+		// At the planned cuts, adjacent AAC chunks can overlap due to encoder padding.
+		// Trim that overlap before muxing the continuous audio track.
+		args = append(args, "-af", "aresample=async=1:min_hard_comp=0.001:first_pts=0", "-c:a", "aac", "-b:a", "128k")
+	} else {
+		args = append(args, "-c:a", "copy")
+	}
+	return append(args,
 		"-movflags", "frag_keyframe+empty_moov+default_base_moof",
 		"-frag_duration", videoFragmentDurationMicros,
 		"-f", "mp4", "pipe:1",
 	)
 }
 
-func concatManifest(inputURLs []string) string {
+func concatManifest(inputURLs []string, inputDurationsSeconds []float64) string {
 	var manifest strings.Builder
 	manifest.WriteString("ffconcat version 1.0\n")
-	for _, inputURL := range inputURLs {
+	for index, inputURL := range inputURLs {
 		manifest.WriteString("file '")
 		manifest.WriteString(strings.ReplaceAll(inputURL, "'", "'\\''"))
 		manifest.WriteString("'\n")
+		if inputDurationsSeconds != nil {
+			// The next chunk starts at the source cut, independent of MP4 padding.
+			fmt.Fprintf(&manifest, "duration %.6f\n", inputDurationsSeconds[index])
+		}
 	}
 	return manifest.String()
 }

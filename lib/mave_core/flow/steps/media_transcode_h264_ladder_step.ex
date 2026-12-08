@@ -503,7 +503,7 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeH264LadderStep do
            ),
          {:ok, chunk_urls} <- booster_chunk_urls(context, chunk_keys),
          {:ok, concat_timing, uploaded} <-
-           concat_booster_objects(context, variant, chunk_urls, timings) do
+           concat_booster_objects(context, variant, chunk_urls, chunks, timings) do
       Enum.each(chunk_keys, fn key ->
         _ = context.storage_adapter.delete_object(context.bucket, key, context.region)
       end)
@@ -587,7 +587,9 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeH264LadderStep do
     end
   end
 
-  defp concat_booster_objects(context, variant, chunk_urls, timings) do
+  defp concat_booster_objects(context, variant, chunk_urls, chunks, timings) do
+    input_durations = Enum.map(chunks, & &1.duration_seconds)
+
     max_bytes =
       timings
       |> Enum.map(&Map.get(&1, :size_bytes, 0))
@@ -605,7 +607,7 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeH264LadderStep do
       case encoding_booster_adapter(:cpu).concat_to_storage(
              chunk_urls,
              session.payload,
-             []
+             input_durations_seconds: input_durations
            ) do
         {:ok, timing} ->
           verified_booster_object(context, variant, timing)
