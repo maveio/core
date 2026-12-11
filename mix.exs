@@ -48,7 +48,7 @@ defmodule MaveCore.MixProject do
   # Type `mix help deps` for examples and options.
   defp deps do
     [
-      {:phoenix, "~> 1.8.17"},
+      {:phoenix, "~> 1.8.18"},
       # Keep downstream applications on the patched token/error boundary.
       {:plug_crypto, ">= 2.2.1 and < 3.0.0"},
       {:phoenix_ecto, "~> 4.5"},
@@ -57,7 +57,7 @@ defmodule MaveCore.MixProject do
       {:decimal, "~> 3.1", override: true},
       {:phoenix_html, "~> 4.4"},
       {:phoenix_live_reload, "~> 1.2", only: :dev},
-      {:phoenix_live_view, "~> 1.2.14"},
+      {:phoenix_live_view, "~> 1.2.16"},
       {:lazy_html, ">= 0.1.13", only: :test},
       {:phoenix_live_dashboard, "~> 0.8.3"},
       {:esbuild, "~> 0.10", runtime: Mix.env() == :dev},
