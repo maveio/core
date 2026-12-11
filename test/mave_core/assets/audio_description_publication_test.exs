@@ -237,6 +237,57 @@ defmodule MaveCore.Assets.AudioDescriptionPublicationTest do
     assert Assets.list_audio_descriptions(embed.asset.current_video.id) == []
   end
 
+  test "a description-only run publishes an additional track without replacing existing media" do
+    embed = embed_fixture()
+    video = embed.asset.current_video
+    video = video |> Ecto.Changeset.change(status: "ready") |> Repo.update!()
+    original_audio = Assets.audio_tracks_for_video(video.id)
+
+    assert {:ok, run} =
+             Flow.start_run(
+               "generate_audio_description",
+               %{
+                 "space_hash" => embed.space.hash,
+                 "embed_hash" => embed.hash,
+                 "video_id" => video.id,
+                 "description_only" => true,
+                 "region" => "eu"
+               },
+               enqueue: false
+             )
+
+    for step <- run.step_runs do
+      output =
+        if step.step_type == "media.mix_audio_description" do
+          %{
+            "status" => "ok",
+            "audio_description" => %{
+              "language" => "en",
+              "audio_filename" => "audio_description_en.mp3",
+              "vtt_filename" => "descriptions_en.vtt",
+              "cue_count" => 1,
+              "ducked_cue_count" => 1
+            }
+          }
+        else
+          %{"status" => "ok"}
+        end
+
+      step |> StepRun.changeset(%{status: "succeeded", output: output}) |> Repo.update!()
+    end
+
+    assert {:ok, %{status: "succeeded"}} = Flow.reconcile_run(run.id, enqueue_jobs: false)
+    assert Assets.audio_tracks_for_video(video.id) == original_audio
+    assert Repo.reload!(video) == video
+    assert {:ok, body} = Storage.get("space-abcde", "abcdefghij/manifest.json", "eu")
+    manifest = Jason.decode!(body)
+    assert [%{"filename" => "audio.mp3"}] = manifest["audio_tracks"]
+    assert [%{"language" => "en"}] = manifest["audio_descriptions"]
+    assert {:ok, playlist} = Storage.get("space-abcde", "abcdefghij/playlist.m3u8", "eu")
+    assert playlist =~ "audio_hls/playlist.m3u8"
+    assert playlist =~ "audio_description_en_hls/playlist.m3u8"
+  end
+
   defp embed_fixture do
     space = Repo.insert!(%Space{hash: "abcde", region: "eu"})
     asset = Repo.insert!(%Asset{space_id: space.id})

@@ -144,9 +144,11 @@ export const DescriptionPlaybackHook = {
 
   sync() {
     this.bindPlayer()
-    this.menu = !this.subtitle && findAudioMenu(this.player?.shadowRoot)
+    this.original = this.el.dataset.kind === "original"
+    const usesAudioDescription = !this.subtitle && !this.original
+    this.menu = usesAudioDescription && findAudioMenu(this.player?.shadowRoot)
     this.track = descriptionTrack(this.menu, this.el.dataset.trackLabel, this.el.dataset.trackLanguage)
-    const available = !!this.player && (this.subtitle || !!this.track)
+    const available = !!this.player && (!usesAudioDescription || !!this.track)
     if (available && this.subtitle && !this.initialized) {
       const language = this.el.dataset.trackLanguage
       if (language && this.player.subtitles && this.player.subtitles !== "all" &&
@@ -160,7 +162,7 @@ export const DescriptionPlaybackHook = {
         this.initialized = !!this.subtitleSelection
       }
     }
-    if (available && !this.subtitle && !this.initialized) {
+    if (available && usesAudioDescription && !this.initialized) {
       this.previousTrack = this.menu.selected
       this.previousTrackLabel = this.menu.tracks.find(track => track.id === this.previousTrack)?.label
       this.initialized = true
@@ -185,7 +187,7 @@ export const DescriptionPlaybackHook = {
       detail: { time: this.player?.currentTime, playing }, bubbles: true,
     }))
     if (!this.error) {
-      this.status.textContent = this.subtitle ? "" : !available ? this.el.dataset.waitingLabel
+      this.status.textContent = !usesAudioDescription ? "" : !available ? this.el.dataset.waitingLabel
         : this.menu.selected === this.track.id ? this.el.dataset.activeLabel : this.el.dataset.inactiveLabel
     }
   },
@@ -193,9 +195,10 @@ export const DescriptionPlaybackHook = {
   async toggle(moment) {
     this.lastSeek = null
     this.sync()
-    if (!this.player || (!this.subtitle && !this.track)) return
+    const usesAudioDescription = !this.subtitle && !this.original
+    if (!this.player || (usesAudioDescription && !this.track)) return
     if (!Number.isFinite(moment) && !this.player.paused) { this.player.pause(); return }
-    if (!this.subtitle && !selectAudioTrack(this.menu, this.track)) {
+    if (usesAudioDescription && !selectAudioTrack(this.menu, this.track)) {
       this.showError()
       return
     }

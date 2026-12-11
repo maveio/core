@@ -124,9 +124,9 @@ defmodule MaveCore.Assets do
   def load_description_document(%Embed{} = embed, id) do
     embed = Repo.preload(embed, [:space, asset: :current_video], force: true)
 
-    with %AudioDescription{audio_origin: :generated, vtt_filename: filename} = description
-         when is_binary(filename) <- get_audio_description_for_embed(id, embed),
-         {:ok, body} <- description_text_body(embed, filename),
+    with %AudioDescription{audio_origin: :generated} = description <-
+           get_audio_description_for_embed(id, embed),
+         {:ok, body} <- description_editor_source(embed, description),
          source_revision = Base.encode16(:crypto.hash(:sha256, body)),
          {:ok, source_document} <- SubtitleDocument.parse(body),
          {:ok, document} <- description_draft_document(description, body, source_revision),
@@ -145,7 +145,8 @@ defmodule MaveCore.Assets do
        %{
          subtitle_id: description.id,
          kind: :audio_description,
-         source_filename: filename,
+         source_filename: description.vtt_filename,
+         published?: !AudioDescription.draft_only?(description),
          language: description.language,
          label: AudioDescription.display_label(description),
          render_status:
@@ -168,6 +169,15 @@ defmodule MaveCore.Assets do
       {:error, _} = error -> error
     end
   end
+
+  defp description_editor_source(_embed, %{text_draft: %{"source_vtt" => body}})
+       when is_binary(body),
+       do: {:ok, body}
+
+  defp description_editor_source(embed, %{vtt_filename: filename}) when is_binary(filename),
+    do: description_text_body(embed, filename)
+
+  defp description_editor_source(_embed, _description), do: {:error, :missing_text}
 
   def save_description_edit(%Embed{} = embed, id, revision, contents) do
     embed = Repo.preload(embed, [:space, asset: :current_video], force: true)
@@ -233,7 +243,9 @@ defmodule MaveCore.Assets do
            {:ok, saved} <-
              description
              |> Ecto.Changeset.change(
-               text_draft: %{"source_revision" => source_revision, "moments" => moments}
+               text_draft:
+                 description_draft_source(description)
+                 |> Map.merge(%{"source_revision" => source_revision, "moments" => moments})
              )
              |> Repo.update() do
         saved
@@ -260,7 +272,9 @@ defmodule MaveCore.Assets do
            {:ok, saved} <-
              description
              |> Ecto.Changeset.change(
-               text_draft: %{"source_revision" => source_revision, "vtt" => body}
+               text_draft:
+                 description_draft_source(description)
+                 |> Map.merge(%{"source_revision" => source_revision, "vtt" => body})
              )
              |> Repo.update() do
         saved
@@ -270,6 +284,10 @@ defmodule MaveCore.Assets do
         {:error, reason} -> Repo.rollback(reason)
       end
     end)
+  end
+
+  defp description_draft_source(description) do
+    Map.take(description.text_draft || %{}, ["source_vtt", "source_audio_key"])
   end
 
   defp description_speech_intervals(embed) do
@@ -621,10 +639,14 @@ defmodule MaveCore.Assets do
         attrs = Map.take(attrs, [:label, :language]) |> Map.put(:user_managed, true)
 
         with {:ok, updated} <- description |> AudioDescription.changeset(attrs) |> Repo.update(),
-             :ok <- refresh_audio_outputs(embed) do
+             :ok <- maybe_refresh_description_outputs(embed, updated) do
           {:ok, updated}
         end
     end
+  end
+
+  defp maybe_refresh_description_outputs(embed, description) do
+    if AudioDescription.draft_only?(description), do: :ok, else: refresh_audio_outputs(embed)
   end
 
   def delete_audio_description_outputs(%Embed{} = embed, id) do
@@ -1858,12 +1880,76 @@ defmodule MaveCore.Assets do
   @doc "Audio descriptions of a video version, by language."
   def list_audio_descriptions(video_id) when is_binary(video_id) do
     AudioDescription
-    |> where([description], description.video_id == ^video_id and is_nil(description.deleted_at))
+    |> where(
+      [description],
+      description.video_id == ^video_id and is_nil(description.deleted_at) and
+        is_nil(fragment("?->>'source_vtt'", description.text_draft))
+    )
     |> order_by([description], asc: description.language)
     |> Repo.all()
   end
 
   def list_audio_descriptions(_video_id), do: []
+
+  def list_audio_description_drafts(video_id) when is_binary(video_id) do
+    AudioDescription
+    |> where(
+      [d],
+      d.video_id == ^video_id and is_nil(d.deleted_at) and
+        not is_nil(fragment("?->>'source_vtt'", d.text_draft))
+    )
+    |> order_by([d], asc: d.language)
+    |> select([d], struct(d, [:id, :language, :label, :user_managed]))
+    |> Repo.all()
+    |> Enum.map(fn draft ->
+      %{
+        id: draft.id,
+        language: draft.language,
+        label: AudioDescription.display_label(draft),
+        draft?: true
+      }
+    end)
+  end
+
+  def list_audio_description_drafts(_video_id), do: []
+
+  def store_audio_description_draft(video, language, vtt, source_audio_key) do
+    with {:ok, document} <- SubtitleDocument.parse(vtt),
+         [_ | _] = moments <- DescriptionDocument.from_vtt(document),
+         {:ok, moments} <- DescriptionDocument.validate(moments, video.duration) do
+      draft = %{
+        "source_vtt" => vtt,
+        "source_revision" => Base.encode16(:crypto.hash(:sha256, vtt)),
+        "source_audio_key" => source_audio_key,
+        "moments" => moments
+      }
+
+      attrs = %{
+        video_id: video.id,
+        language: language,
+        generation_language: language,
+        audio_filename: MaveCore.AudioDescription.audio_filename(language),
+        user_managed: true
+      }
+
+      with {:ok, candidate} <-
+             %AudioDescription{}
+             |> AudioDescription.changeset(attrs)
+             |> Ecto.Changeset.put_change(:text_draft, draft)
+             |> Repo.insert(
+               on_conflict: :nothing,
+               conflict_target: [:video_id, :generation_language]
+             ) do
+        existing =
+          Repo.get_by!(AudioDescription, video_id: video.id, generation_language: language)
+
+        {:ok, if(candidate.id == existing.id, do: :created, else: :existing)}
+      end
+    else
+      [] -> {:ok, :empty}
+      {:error, reason} -> {:error, reason}
+    end
+  end
 
   defp hls_subtitles(%Embed{} = embed) do
     version = Embeds.current_video_version(embed)

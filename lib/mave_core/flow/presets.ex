@@ -76,6 +76,30 @@ defmodule MaveCore.Flow.Presets do
      |> maybe_override_preset("publish_remote_local")}
   end
 
+  def fetch("generate_audio_description") do
+    preparation = [
+      background_step("inspect_media", "media.inspect", "Inspect Media", [], %{"strict" => true}),
+      background_step(
+        "transcode_audio",
+        "media.transcode_audio",
+        "Prepare Source Audio",
+        ["inspect_media"],
+        %{
+          "strict" => true,
+          "description_source" => true
+        }
+      )
+    ]
+
+    {:ok,
+     %{
+       "slug" => "generate_audio_description",
+       "name" => "Generate Audio Description",
+       "description" => "Generates a description track from an existing video.",
+       "definition" => with_audio_description(%{"steps" => preparation}, ["transcode_audio"])
+     }}
+  end
+
   def fetch(_), do: {:error, :preset_not_found}
 
   defp durable_remote_definition(%{"steps" => steps} = definition) do
@@ -110,7 +134,10 @@ defmodule MaveCore.Flow.Presets do
   end
 
   # A single original-language track is generated in the background.
-  defp with_audio_description(definition) do
+  defp with_audio_description(
+         definition,
+         audio_dependencies \\ ["transcribe_audio", "transcode_audio"]
+       ) do
     steps = [
       background_step(
         "detect_scenes",
@@ -123,11 +150,7 @@ defmodule MaveCore.Flow.Presets do
         "describe_video",
         "ai.describe_video",
         "Describe Video",
-        [
-          "detect_scenes",
-          "transcribe_audio",
-          "transcode_audio"
-        ],
+        ["detect_scenes" | audio_dependencies],
         %{"policy_version" => 3}
       ),
       background_step(

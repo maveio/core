@@ -10,7 +10,15 @@ defmodule MaveCore.Flow.Steps.AiDescribeVideoStep do
   @behaviour MaveCore.Flow.Step
   require Logger
 
-  alias MaveCore.AudioDescription.{Budget, Cues, Observations, Script, Timeline}
+  alias MaveCore.AudioDescription.{
+    Budget,
+    Cues,
+    DescriptionDocument,
+    Observations,
+    Script,
+    Timeline
+  }
+
   alias MaveCore.AudioDescription.Publication
   alias MaveCore.Embeds.SettingsSerializer
   alias MaveCore.Flow.Steps.AudioDescriptionSupport, as: AD
@@ -48,6 +56,7 @@ defmodule MaveCore.Flow.Steps.AiDescribeVideoStep do
          rejected = allocation.rejected ++ alignment["rejected"],
          cues = allocation.cues,
          language = AD.language(ctx),
+         {:ok, draft_key} <- store_draft(ctx, candidates, language),
          {:ok, cues_key} <-
            AD.put_json(ctx, AD.work_key(ctx, "#{language}/cues.json"), Cues.to_json(cues)),
          {:ok, speech_key} <-
@@ -69,6 +78,7 @@ defmodule MaveCore.Flow.Steps.AiDescribeVideoStep do
         "step_id" => ctx.step_id,
         "language" => language,
         "cues_key" => cues_key,
+        "draft_key" => draft_key,
         "plan_key" => plan_key,
         "observations_key" => narration.observations_key,
         "observations_reused" => narration.observations_reused,
@@ -99,6 +109,15 @@ defmodule MaveCore.Flow.Steps.AiDescribeVideoStep do
       {:error, reason} ->
         AD.failure(@step_type, ctx, reason)
     end
+  end
+
+  defp store_draft(_ctx, [], _language), do: {:ok, nil}
+
+  defp store_draft(ctx, candidates, language) do
+    run_id = ctx.usage_context[:flow_run_id] || "inline"
+    key = AD.work_key(ctx, "draft-#{run_id}.vtt")
+    cues = Enum.take(candidates, DescriptionDocument.max_moments())
+    AD.put_private(ctx, key, Cues.to_vtt(cues, language), "text/vtt")
   end
 
   defp narration(ctx, document, transcript) do
@@ -346,7 +365,11 @@ defmodule MaveCore.Flow.Steps.AiDescribeVideoStep do
 
   defp transcribe_with(provider, ctx, key) do
     opts = [filename: Path.basename(key), content_type: "audio/mpeg"]
-    url = SettingsSerializer.storage_object_url(ctx.bucket, key)
+
+    url =
+      unless ctx.run_input["description_only"] == true do
+        SettingsSerializer.storage_object_url(ctx.bucket, key)
+      end
 
     url_result =
       if is_binary(url) and function_exported?(provider, :transcribe_url, 2),

@@ -45,8 +45,10 @@ defmodule MaveCore.Workers.DescriptionAudioWorker do
   end
 
   defp handle_render_error(job, embed, description, id, reason) do
+    does_not_fit? = match?({:description_does_not_fit, _}, reason)
+
     terminal =
-      match?({:description_does_not_fit, _}, reason) or
+      does_not_fit? or
         reason in [:generation_disabled, :stale_document, :insufficient_ad_credit] or
         job.attempt >= job.max_attempts
 
@@ -54,7 +56,7 @@ defmodule MaveCore.Workers.DescriptionAudioWorker do
       mark_failed(description.id, id, reason)
 
       Events.broadcast_updated(embed.space_id, embed.id, %{
-        "description_audio" => "failed",
+        "description_audio" => if(does_not_fit?, do: "does_not_fit", else: "failed"),
         "insufficient_credit" => reason == :insufficient_ad_credit,
         "render_id" => id
       })
@@ -84,7 +86,7 @@ defmodule MaveCore.Workers.DescriptionAudioWorker do
     with true <- Spaces.audio_description_active?(embed.space),
          {:ok, editor} <- Assets.load_description_document(embed, description.id),
          {_, %{"render_id" => ^render_id}} <- editor.revision,
-         {:ok, outputs} <- original_audio(ctx, video),
+         {:ok, outputs} <- original_audio(ctx, video, description),
          {:ok, attrs, characters} <-
            EditorAudio.render(
              ctx
@@ -124,7 +126,14 @@ defmodule MaveCore.Workers.DescriptionAudioWorker do
 
   defp render_lines(editor), do: editor.moments
 
-  defp original_audio(ctx, video) do
+  defp original_audio(ctx, _video, %AudioDescription{
+         text_draft: %{"source_vtt" => _, "source_audio_key" => key}
+       })
+       when is_binary(key) do
+    {:ok, %{"transcode_audio" => %{"status" => "ok", "bucket" => ctx.bucket, "key" => key}}}
+  end
+
+  defp original_audio(ctx, video, _description) do
     track = Enum.find(Assets.audio_tracks_for_video(video.id), & &1.default)
 
     if is_nil(track) and silent_video?(ctx, video.id) do

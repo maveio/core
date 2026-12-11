@@ -49,7 +49,8 @@ defmodule MaveCoreWeb.Dashboard.MediaFileController do
     with true <- format in ["mp3", "vtt"],
          {:ok, space} <- resolve_space(conn.assigns.current_user, params),
          {:ok, embed} <- Embeds.resolve_dashboard_embed(space, embed_id),
-         %{} = track <- Assets.get_audio_description_for_embed(id, embed) do
+         %{} = track <- Assets.get_audio_description_for_embed(id, embed),
+         false <- MaveCore.Assets.AudioDescription.draft_only?(track) do
       filename = if format == "mp3", do: track.audio_filename, else: track.vtt_filename
       download_file(conn, space, embed, filename, track.label || track.language || "description")
     else

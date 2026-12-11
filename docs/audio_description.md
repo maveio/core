@@ -3,7 +3,7 @@
 Audio description makes a video followable for blind and low-vision viewers: a
 voice describes what happens on screen. A space opts in under **Settings →
 Features → Audio description**. From then on, every new upload and reprocessing
-run of a video of at most 10 minutes gets one description in its detected
+run of a video can get one description in its detected
 spoken language (English when no language is known):
 
 - `audio_description_<lang>.mp3`: a full mix of the video's own audio with the
@@ -12,7 +12,13 @@ spoken language (English when no language is known):
 - `descriptions_<lang>.vtt`: a WebVTT with `Kind: descriptions`, containing exactly
   the spoken descriptions, timed to when they are spoken.
 
-Existing videos only get audio descriptions when they are processed again.
+After opting in, open an existing video's settings and select **Generate audio
+description** under **Audio descriptions**. Mave generates a description track
+from the original file of the current video version.
+
+When a script is available but the audio cannot be rendered, the dashboard
+shows an editable draft. The editor previews the original audio, and the
+description becomes available in playback once a render succeeds.
 
 The flow input can set `audio_description.fallback_language` (default `en`).
 A `fallback_language` step parameter overrides that default. These values are
@@ -246,8 +252,8 @@ languages and HLS/MP3/VTT formats under **Audio descriptions** in Settings and
 The file menu on audio tracks, audio descriptions and subtitles provides file
 downloads and replacement. Removing a track asks for confirmation.
 
-Under **Settings → Audio descriptions**, tracks can be uploaded, renamed,
-retagged with a language, replaced, or removed. Upload a complete MP3 mix with
+Under **Settings → Audio descriptions**, tracks can be renamed, retagged with a
+language, replaced, or removed. To replace a track, upload a complete MP3 mix with
 both the original audio and spoken descriptions; the player switches tracks
 rather than mixing them. Uploaded tracks can share a language. A manually
 replaced track has no generated VTT, since the old text may not match the new
