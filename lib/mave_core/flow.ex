@@ -3663,16 +3663,7 @@ defmodule MaveCore.Flow do
          %Asset{current_video_id: ^video_id} <- Repo.get(Asset, embed.asset_id),
          %Video{} = video <- Repo.get(Video, video_id),
          [] <- Assets.list_audio_descriptions(video_id) do
-      if Enum.any?(run.step_runs, &description_output?/1) do
-        sync_audio_descriptions(video_id, run.step_runs)
-
-        case Assets.refresh_audio_outputs(embed) do
-          :ok -> report_published_descriptions(embed, video, run.id, run.step_runs)
-          {:error, reason} -> Repo.rollback(reason)
-        end
-      else
-        maybe_deliver_description_draft(run, embed, video)
-      end
+      finalize_description_run(run, embed, video)
     else
       _ -> :ok
     end
@@ -3705,6 +3696,19 @@ defmodule MaveCore.Flow do
   end
 
   defp maybe_finalize_video_run(_run), do: :ok
+
+  defp finalize_description_run(run, embed, video) do
+    if Enum.any?(run.step_runs, &description_output?/1) do
+      sync_audio_descriptions(video.id, run.step_runs)
+
+      case Assets.refresh_audio_outputs(embed) do
+        :ok -> report_published_descriptions(embed, video, run.id, run.step_runs)
+        {:error, reason} -> Repo.rollback(reason)
+      end
+    else
+      maybe_deliver_description_draft(run, embed, video)
+    end
+  end
 
   defp description_output?(%StepRun{
          step_type: "media.mix_audio_description",
