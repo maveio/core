@@ -9,8 +9,8 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeAudioStep do
   """
   @behaviour MaveCore.Flow.Step
 
-  alias MaveCore.EncodingBooster
   alias MaveCore.AudioDescription
+  alias MaveCore.EncodingBooster
   alias MaveCore.Flow.Steps.Support, as: StepSupport
   alias MaveCore.Languages
   alias MaveCore.Media.{Signature, Storage}
