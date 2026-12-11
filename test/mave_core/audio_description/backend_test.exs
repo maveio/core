@@ -41,8 +41,13 @@ defmodule MaveCore.AudioDescription.BackendTest do
     def get(_, "transcript.json", _), do: {:ok, %{"segments" => []}}
     def get(_, key, _), do: raise("Unexpected image/cache read: #{key}")
 
-    def put(_, key, body, _, _) do
+    def put(_, key, body, "application/json", _) do
       send(self(), {:stored, key, Jason.decode!(body)})
+      {:ok, %{}}
+    end
+
+    def put(_, key, body, "text/vtt", _) do
+      send(self(), {:stored, key, body})
       {:ok, %{}}
     end
   end
@@ -91,6 +96,9 @@ defmodule MaveCore.AudioDescription.BackendTest do
     assert {:ok, result, []} = AiDescribeVideoStep.run(%{"id" => "describe_video"}, context)
     assert result["analysis_provider"] == "host"
     assert result["cue_count"] == 1
+    assert %{"draft_key" => draft_key} = result
+    assert_received {:stored, ^draft_key, "WEBVTT" <> _ = draft}
+    assert draft =~ "A door opens."
     assert_received :host_described
     assert AudioDescriptionSupport.writer_provider(%{run_input: context.run_input}) == HostBackend
   end
