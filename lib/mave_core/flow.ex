@@ -289,6 +289,76 @@ defmodule MaveCore.Flow do
     end
   end
 
+  @doc "Queues audio description for the current version of an already playable video."
+  def generate_audio_description(
+        %Space{} = space,
+        %Embed{type: :video} = embed,
+        expected_video_id
+      )
+      when is_binary(expected_video_id) do
+    Repo.transaction(fn ->
+      with {:ok, current} <- Embeds.resolve_dashboard_embed(space, embed.id),
+           :ok <- lock_video_asset!(current.asset_id),
+           %Asset{current_video_id: ^expected_video_id} <- Repo.get(Asset, current.asset_id),
+           %Video{status: status, duration: duration} = video <-
+             Repo.get(Video, expected_video_id),
+           true <- status in @ready_video_statuses and is_number(duration) and duration > 0,
+           %{} = description <- MaveCore.AudioDescription.run_input(current.space),
+           [] <- Assets.list_audio_descriptions(video.id),
+           [] <- Assets.list_audio_description_drafts(video.id),
+           false <- description_generation_running?(current, video.id),
+           {:ok, run} <- start_description_run(current, video, description) do
+        run
+      else
+        {:error, reason} -> Repo.rollback(reason)
+        _ -> Repo.rollback(:description_unavailable)
+      end
+    end)
+  end
+
+  def generate_audio_description(_space, _embed, _expected_video_id),
+    do: {:error, :description_unavailable}
+
+  defp description_generation_running?(embed, video_id) do
+    space_hash = embed.space.hash
+    embed_hash = embed.hash
+
+    Repo.exists?(
+      from(run in Run,
+        where: run.status in ["queued", "running"],
+        where:
+          fragment("?->>'video_id' = ?", run.input, ^video_id) or
+            (fragment("?->>'space_hash' = ?", run.input, ^space_hash) and
+               fragment("?->>'embed_hash' = ?", run.input, ^embed_hash))
+      )
+    )
+  end
+
+  defp start_description_run(embed, video, description) do
+    space = embed.space
+    version = Embeds.current_video_version(video)
+    bucket = Storage.bucket_for_space(space.hash, space.region)
+    prefix = MaveCore.AudioDescription.version_prefix(embed.hash, version)
+    key = prefix <> "/original"
+
+    with {:ok, url} <- Storage.ffmpeg_input_url(bucket, key, space.region) do
+      start_run("generate_audio_description", %{
+        "description_only" => true,
+        "space_hash" => space.hash,
+        "embed_hash" => embed.hash,
+        "video_id" => video.id,
+        "version" => version,
+        "region" => space.region,
+        "language" => Assets.subtitle_source_language(video),
+        "audio_description" => description,
+        "source_bucket" => bucket,
+        "source_key" => key,
+        "source_region" => space.region,
+        "input_url" => url
+      })
+    end
+  end
+
   @doc "Resumes an interrupted original description using the existing scene and transcript outputs."
   def retry_skipped_description(%Space{} = space, %Embed{} = embed, expected_run_id) do
     Repo.transaction(fn ->
@@ -1215,6 +1285,12 @@ defmodule MaveCore.Flow do
       do: :encoding_booster,
       else: :inline
   end
+
+  defp executor_for_step(
+         %{"type" => "media.transcode_audio", "params" => %{"description_source" => true}},
+         _context
+       ),
+       do: StepRegistry.executor_for("media.transcode_audio")
 
   defp executor_for_step(%{"type" => step_type}, _context)
        when step_type in [
@@ -3026,6 +3102,7 @@ defmodule MaveCore.Flow do
     with true <- completed_renditions != [] or hls_master_output?(output),
          %Run{input: %{"space_hash" => space_hash, "embed_hash" => embed_hash}} = run <-
            Repo.get(Run, flow_run_id),
+         false <- run.input["description_only"] == true,
          step_runs when is_list(step_runs) <- list_step_runs(flow_run_id),
          %Embed{} = embed <- Embeds.get_embed_by_hashes(space_hash, embed_hash),
          %Video{} = video <- run_video(run, embed) do
@@ -3457,6 +3534,12 @@ defmodule MaveCore.Flow do
 
   defp flow_step_job_queue(
          input,
+         %{"type" => "media.transcode_audio", "params" => %{"description_source" => true}} = step
+       ),
+       do: default_media_step_queue(input, step)
+
+  defp flow_step_job_queue(
+         input,
          %{"type" => step_type} = step
        )
        when step_type in [
@@ -3567,6 +3650,38 @@ defmodule MaveCore.Flow do
 
   defp maybe_finalize_video_run(
          %Run{
+           input: %{
+             "description_only" => true,
+             "space_hash" => space_hash,
+             "embed_hash" => embed_hash,
+             "video_id" => video_id
+           }
+         } = run
+       ) do
+    with %Embed{} = embed <- Embeds.get_embed_by_hashes(space_hash, embed_hash),
+         :ok <- lock_video_asset!(embed.asset_id),
+         %Asset{current_video_id: ^video_id} <- Repo.get(Asset, embed.asset_id),
+         %Video{} = video <- Repo.get(Video, video_id),
+         [] <- Assets.list_audio_descriptions(video_id) do
+      if Enum.any?(run.step_runs, &description_output?/1) do
+        sync_audio_descriptions(video_id, run.step_runs)
+
+        case Assets.refresh_audio_outputs(embed) do
+          :ok -> report_published_descriptions(embed, video, run.id, run.step_runs)
+          {:error, reason} -> Repo.rollback(reason)
+        end
+      else
+        maybe_deliver_description_draft(run, embed, video)
+      end
+    else
+      _ -> :ok
+    end
+  end
+
+  defp maybe_finalize_video_run(%Run{input: %{"description_only" => true}}), do: :ok
+
+  defp maybe_finalize_video_run(
+         %Run{
            input: %{"space_hash" => space_hash, "embed_hash" => embed_hash},
            step_runs: step_runs
          } = run
@@ -3590,6 +3705,63 @@ defmodule MaveCore.Flow do
   end
 
   defp maybe_finalize_video_run(_run), do: :ok
+
+  defp description_output?(%StepRun{
+         step_type: "media.mix_audio_description",
+         status: "succeeded",
+         output: %{"status" => "ok", "audio_description" => %{}}
+       }),
+       do: true
+
+  defp description_output?(_step), do: false
+
+  defp maybe_deliver_description_draft(run, embed, video) do
+    with true <- current_run_video?(embed, video),
+         false <- Enum.any?(run.step_runs, &description_output?/1),
+         %{"draft_key" => key, "language" => language, "duration" => seconds}
+         when is_binary(key) and is_binary(language) and is_number(seconds) and seconds > 0 <-
+           Enum.find_value(run.step_runs, fn
+             %StepRun{step_type: "ai.describe_video", output: %{"status" => "ok"} = output} ->
+               output
+
+             _ ->
+               nil
+           end) do
+      deliver_description_draft(run, embed, video, key, language, round(seconds))
+    else
+      _ -> :ok
+    end
+  end
+
+  defp deliver_description_draft(run, embed, video, key, language, seconds) do
+    region = embed.space.region
+    bucket = Storage.bucket_for_space(embed.space.hash, region)
+    storage = Application.get_env(:mave_core, :flow_storage_adapter, Storage)
+
+    source_audio_key =
+      Enum.find_value(run.step_runs, fn
+        %StepRun{step_type: "media.transcode_audio", output: %{"status" => "ok", "key" => key}} ->
+          key
+
+        _ ->
+          nil
+      end)
+
+    with {:ok, body} when is_binary(body) <- storage.get(bucket, key, region),
+         {:ok, :created} <-
+           Assets.store_audio_description_draft(
+             Repo.get!(Video, video.id),
+             language,
+             body,
+             source_audio_key
+           ) do
+      :ok = Publication.published(embed, video.id, language, :generation, run.id, seconds)
+    else
+      {:ok, result} when result in [:existing, :empty] -> :ok
+      {:error, reason} -> Repo.rollback(reason)
+      _ -> Repo.rollback(:invalid_description_draft)
+    end
+  end
 
   defp lock_video_asset!(asset_id) when is_binary(asset_id) do
     Asset
@@ -3680,6 +3852,13 @@ defmodule MaveCore.Flow do
   defp current_run_video?(_embed, _video), do: false
 
   defp maybe_broadcast_reconciled_run({:ok, %Run{status: "succeeded"} = run} = result) do
+    maybe_broadcast_ready_embed_update(run)
+    result
+  end
+
+  defp maybe_broadcast_reconciled_run(
+         {:ok, %Run{status: "failed", input: %{"description_only" => true}} = run} = result
+       ) do
     maybe_broadcast_ready_embed_update(run)
     result
   end
@@ -4362,6 +4541,7 @@ defmodule MaveCore.Flow do
 
     with %{"status" => "ok"} <- output,
          %Run{input: %{"space_hash" => space_hash, "embed_hash" => embed_hash}} <- run,
+         false <- run.input["description_only"] == true,
          step_runs when is_list(step_runs) <- list_step_runs(flow_run_id),
          %{} = playback_output <- processing_playback_output(run, step_runs),
          %Embed{} = embed <- Embeds.get_embed_by_hashes(space_hash, embed_hash),
@@ -4608,6 +4788,7 @@ defmodule MaveCore.Flow do
               ] do
     with %Run{input: %{"space_hash" => space_hash, "embed_hash" => embed_hash}} = run <-
            Repo.get(Run, flow_run_id),
+         false <- run.input["description_only"] == true,
          step_runs when is_list(step_runs) <- list_step_runs(flow_run_id),
          %Embed{} = embed <- Embeds.get_embed_by_hashes(space_hash, embed_hash),
          %Video{} = video <- run_video(run, embed) do
@@ -5322,6 +5503,7 @@ defmodule MaveCore.Flow do
   defp maybe_finalize_ready_embed(run, video, space_hash, embed_hash, step_runs) do
     case Embeds.get_embed_by_hashes(space_hash, embed_hash) do
       %Embed{} = embed ->
+        maybe_deliver_description_draft(run, embed, video)
         durable_original = uploaded_original_output(step_runs) || %{}
 
         durable_original =

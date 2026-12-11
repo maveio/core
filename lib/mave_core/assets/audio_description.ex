@@ -51,6 +51,9 @@ defmodule MaveCore.Assets.AudioDescription do
     |> unique_constraint([:video_id, :generation_language])
   end
 
+  def draft_only?(%__MODULE__{text_draft: %{"source_vtt" => body}}), do: is_binary(body)
+  def draft_only?(%__MODULE__{}), do: false
+
   def display_label(%__MODULE__{} = description) do
     name =
       MaveCore.Languages.spoken_language(description.language) ||

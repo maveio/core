@@ -1,5 +1,5 @@
 defmodule MaveCore.AudioDescription.Publication do
-  @moduledoc "Optional observer for newly published description tracks and editor revisions."
+  @moduledoc "Optional observer for delivered description drafts, tracks, and editor revisions."
 
   def published(embed, video, language, operation, reference, quantity) do
     if observer = observer() do
@@ -22,12 +22,19 @@ defmodule MaveCore.AudioDescription.Publication do
     end
   end
 
-  def generation_notice(space, user, access_context, skipped) do
-    with module when not is_nil(module) <- observer(),
-         true <- Code.ensure_loaded?(module) and function_exported?(module, :generation_notice, 4) do
-      module.generation_notice(space, user, access_context, skipped)
-    else
-      _ -> nil
+  def generation_notice(space, user, access_context, request) do
+    observer = observer()
+
+    cond do
+      is_nil(observer) and request[:manual?] ->
+        %{ready?: true, title: nil, detail: nil, purchase_path: nil}
+
+      (observer && Code.ensure_loaded?(observer)) and
+          function_exported?(observer, :generation_notice, 4) ->
+        observer.generation_notice(space, user, access_context, request)
+
+      true ->
+        nil
     end
   end
 

@@ -45,6 +45,27 @@ defmodule MaveCore.Embeds.PendingMedia do
 
   def skipped_description(_, _), do: nil
 
+  def description_generation_failure(
+        %Run{input: %{"description_only" => true, "video_id" => video_id}, status: status} = run,
+        video_id
+      )
+      when status in ["succeeded", "failed"] and is_binary(video_id) do
+    mix_step = Enum.find(run.step_runs, &(&1.step_type == "media.mix_audio_description"))
+
+    case mix_step do
+      %{output: %{"status" => "ok", "audio_description" => %{}}} ->
+        nil
+
+      %{output: %{"reason" => "no_descriptions"}} ->
+        :no_description_fits
+
+      _ ->
+        if !Enum.any?(run.step_runs, &credit_skipped_script?/1), do: :generation_failed
+    end
+  end
+
+  def description_generation_failure(_, _), do: nil
+
   defp credit_skipped_script?(step) do
     step.step_type == "ai.describe_video" and step.status == "succeeded" and
       match?(%{"status" => "skipped", "reason" => "insufficient_credit"}, step.output)
@@ -158,6 +179,10 @@ defmodule MaveCore.Embeds.PendingMedia do
     do: :subtitles
 
   defp media_kind(_), do: nil
+
+  defp eligible?(kind, %{input: %{"description_only" => true}}, _outputs)
+       when kind in [:audio_tracks, :subtitles],
+       do: false
 
   defp eligible?(:subtitles, %{input: %{"automatic_subtitles_enabled" => false}}, _outputs),
     do: false

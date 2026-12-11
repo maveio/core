@@ -37,7 +37,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
            Assets.load_description_document(socket.assigns.embed, editor.subtitle_id),
          {_, draft} <- saved.revision,
          true <-
-           ((status == "failed" and draft) && draft["render_id"] == id) ||
+           ((status in ["failed", "does_not_fit"] and draft) && draft["render_id"] == id) ||
              (status == "published" and is_nil(draft) and
                 saved.source_filename == "descriptions_edit_#{id}.vtt") do
       {:ok,
@@ -45,6 +45,8 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
          editor
          | revision: saved.revision,
            source_document: saved.source_document,
+           source_filename: saved.source_filename,
+           published?: saved.published?,
            render_status: saved.render_status || "published"
        })}
     else
@@ -123,28 +125,75 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
 
   defp assign_generation_notice(socket) do
     assigns = socket.assigns
-    skipped = assigns.video && Map.get(assigns.video, :skipped_description)
+
+    request =
+      if Spaces.audio_description_active?(assigns.current_space) do
+        generation_request(assigns.video)
+      end
 
     notice =
-      if skipped && Spaces.audio_description_active?(assigns.current_space) &&
-           !Enum.any?(
-             Map.get(assigns.video, :audio_descriptions, []) || [],
-             &(&1.language == skipped.language)
-           ) do
+      if request do
         Publication.generation_notice(
           assigns.current_space,
           assigns.current_user,
           assigns[:space_access_context],
-          skipped
+          request
         )
       end
 
-    assign(socket, :generation_notice, notice)
+    assign(
+      socket,
+      :generation_notice,
+      notice &&
+        Map.merge(notice, %{manual?: request[:manual?] == true, failure: request[:failure]})
+    )
   end
+
+  defp generation_request(%{original: %{audio_only: true}}), do: nil
+  defp generation_request(%{audio_description_drafts: [_ | _]}), do: nil
+
+  defp generation_request(%{skipped_description: %{language: language} = skipped} = video) do
+    if !Enum.any?(video.audio_descriptions || [], &(&1.language == language)), do: skipped
+  end
+
+  defp generation_request(
+         %{
+           status: status,
+           audio_descriptions: [],
+           description_generation_running: false,
+           pending_media: %{audio_descriptions: []},
+           original: %{audio_only: false, duration: duration}
+         } = video
+       )
+       when status in ["ready", "playable"] and is_number(duration) and duration > 0 do
+    %{
+      manual?: true,
+      seconds: round(duration),
+      failure: Map.get(video, :description_generation_failure)
+    }
+  end
+
+  defp generation_request(_), do: nil
 
   @impl true
   def handle_event("refresh_description_notice", _, socket),
     do: {:noreply, assign_generation_notice(socket)}
+
+  def handle_event("generate_audio_description", _, socket) do
+    assigns = socket.assigns
+
+    with %{ready?: true, manual?: true} <- assigns.generation_notice,
+         %{asset: %{current_video_id: video_id}} = embed <- assigns.embed,
+         {:ok, _} <-
+           MaveCore.Flow.generate_audio_description(assigns.current_space, embed, video_id) do
+      notify_parent(:audio_tracks_updated)
+      {:noreply, assign(socket, generation_notice: nil, audio_description_form: nil)}
+    else
+      _ ->
+        notify_parent(:audio_tracks_updated)
+        {:noreply, put_flash(socket, :error, gettext("Audio description could not be started."))}
+    end
+  end
 
   def handle_event("generate_skipped_description", _, socket) do
     assigns = socket.assigns
@@ -375,31 +424,6 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
       nil ->
         {:noreply, socket}
     end
-  end
-
-  def handle_event("add_audio_description", _params, socket) do
-    {:noreply,
-     assign(socket, :audio_description_form, %{
-       mode: :new,
-       audio_track_id: nil,
-       label: gettext("Audio description"),
-       language: ""
-     })}
-  end
-
-  def handle_event("cancel_audio_description", _params, socket) do
-    {:noreply, assign(socket, :audio_description_form, nil)}
-  end
-
-  def handle_event("change_new_audio_description", %{"audio_track" => params}, socket) do
-    form = socket.assigns.audio_description_form || %{mode: :new, audio_track_id: nil}
-
-    {:noreply,
-     assign(
-       socket,
-       :audio_description_form,
-       Map.merge(form, %{label: params["label"] || "", language: params["language"] || ""})
-     )}
   end
 
   def handle_event("replace_audio_description", %{"id" => id}, socket) do
@@ -1006,11 +1030,9 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
   @impl true
   def render(assigns) do
     assigns =
-      assign(
-        assigns,
-        :generating_audio,
-        match?(%{render_status: "queued"}, assigns.subtitle_editor)
-      )
+      assigns
+      |> assign(:generating_audio, match?(%{render_status: "queued"}, assigns.subtitle_editor))
+      |> assign(:original_audio_preview, match?(%{published?: false}, assigns.subtitle_editor))
 
     ~H"""
     <div id={@id}>
@@ -1100,9 +1122,18 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
                 <% Map.get(@subtitle_editor, :render_status) == "published" and !subtitle_editor_changed?(@subtitle_editor) -> %>
                   {gettext("Audio updated.")}
                 <% @subtitle_editor.kind == :audio_description and @subtitle_editor.render_status == "does_not_fit" and !subtitle_editor_changed?(@subtitle_editor) -> %>
-                  {description_fit_message(@subtitle_editor.revision)}
+                  <p class="text-amber-400">
+                    {description_fit_message(@subtitle_editor.revision)}
+                    {gettext("Shorten the text or adjust its timing.")}
+                  </p>
                 <% @subtitle_editor.kind == :audio_description and @subtitle_editor.render_status == "failed" -> %>
                   {gettext("The audio update failed. Your edits are saved. Press Save to retry.")}
+                <% @original_audio_preview and @subtitle_editor.render_status == "draft" and Map.get(@video, :description_generation_failure) == :no_description_fits -> %>
+                  <p class="text-amber-400">
+                    {gettext(
+                      "The generated narration did not fit. Shorten the text or move it to a longer pause before generating audio."
+                    )}
+                  </p>
                 <% @subtitle_editor.webvtt_view -> %>
                   {gettext("Edit or paste WebVTT, including cue timings and line breaks.")}
                 <% @subtitle_editor.kind == :audio_description and !@subtitle_editor.render_enabled -> %>
@@ -1126,7 +1157,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
             phx-update="ignore"
             data-player-embed={@video.public_id}
             data-track-label={@subtitle_editor.label}
-            data-kind={@subtitle_editor.kind}
+            data-kind={if @original_audio_preview, do: "original", else: @subtitle_editor.kind}
             data-track-language={@subtitle_editor.language}
             data-track-src={
               if @subtitle_editor.kind == :subtitle do
@@ -1138,7 +1169,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
             }
             data-duration={@subtitle_editor.duration}
             data-play-label={
-              if(@subtitle_editor.kind == :subtitle,
+              if(@subtitle_editor.kind == :subtitle || @original_audio_preview,
                 do: gettext("Play video"),
                 else: gettext("Play with audio description")
               )
@@ -1147,7 +1178,8 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
             data-active-label={gettext("Published AD")}
             data-inactive-label={gettext("AD not active")}
             data-waiting-label={
-              if @subtitle_editor.kind == :audio_description, do: gettext("Waiting for AD audio")
+              if @subtitle_editor.kind == :audio_description && !@original_audio_preview,
+                do: gettext("Waiting for AD audio")
             }
             data-error-label={gettext("Could not play the video. Please try again.")}
             class="mb-3 flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-stone-800 pb-2"
@@ -1170,7 +1202,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
               icon_only
               data-play-toggle
               aria-label={
-                if(@subtitle_editor.kind == :subtitle,
+                if(@subtitle_editor.kind == :subtitle || @original_audio_preview,
                   do: gettext("Play video"),
                   else: gettext("Play with audio description")
                 )
@@ -1195,7 +1227,8 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
               class="text-[10px] text-stone-500"
               title={@subtitle_editor.label}
             >
-              {if @subtitle_editor.kind == :audio_description, do: gettext("Waiting for AD audio")}
+              {if @subtitle_editor.kind == :audio_description && !@original_audio_preview,
+                do: gettext("Waiting for AD audio")}
             </span>
             <div class="flex-1" />
             <.dash_button
@@ -1754,14 +1787,16 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
       )
       |> assign(
         :show_audio_descriptions_section,
-        Map.get(pending, :audio_descriptions, []) != [] or
-          show_audio_descriptions_section?(
-            assigns.current_space,
-            assigns.video,
-            assigns.audio_description_form,
-            assigns.audio_description_vtt_form,
-            audio_upload_pending(assigns.processing_uploaded_audio_track, :audio_description)
-          )
+        not match?(%{original: %{audio_only: true}}, assigns.video) and
+          (Map.get(assigns.video || %{}, :audio_description_drafts, []) != [] or
+             Map.get(pending, :audio_descriptions, []) != [] or
+             show_audio_descriptions_section?(
+               assigns.current_space,
+               assigns.video,
+               assigns.audio_description_form,
+               assigns.audio_description_vtt_form,
+               audio_upload_pending(assigns.processing_uploaded_audio_track, :audio_description)
+             ))
       )
       |> assign(
         :show_subtitles_section,
@@ -1809,6 +1844,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
         current_space={@current_space}
         video_id={@video.id}
         tracks={Map.get(@video, :audio_descriptions, [])}
+        description_drafts={Map.get(@video, :audio_description_drafts, [])}
         generated_tracks={Map.get(@generated_media, :audio_descriptions, [])}
         audio_track_form={@audio_description_form}
         vtt_form={@audio_description_vtt_form}
@@ -2746,6 +2782,10 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
     )
   end
 
+  defp audio_menu_items(:audio_description, %{draft?: true} = track, _space, _video_id, _events) do
+    [description_text_menu_item(track.id)]
+  end
+
   defp audio_menu_items(kind, track, space, video_id, events) do
     prefix = if kind == :audio_description, do: "audio-description", else: "audio-track"
     format = if kind == :audio_description, do: "MP3", else: audio_track_format(track)
@@ -2791,12 +2831,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
 
         {:audio_description, :generated} ->
           [
-            menu_item(
-              "#{prefix}-edit-text-#{track.id}",
-              gettext("Edit text"),
-              "hero-pencil-square",
-              event: "edit_description_text",
-              value: %{id: track.id},
+            description_text_menu_item(track.id,
               disabled: is_nil(track.vtt_url),
               separator: true
             )
@@ -2820,6 +2855,15 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
           disabled: track.default
         )
       ]
+  end
+
+  defp description_text_menu_item(id, opts \\ []) do
+    menu_item(
+      "audio-description-edit-text-#{id}",
+      gettext("Edit text"),
+      "hero-pencil-square",
+      [event: "edit_description_text", value: %{id: id}] ++ opts
+    )
   end
 
   defp subtitle_menu_items(subtitle, space, video_id) do
@@ -2850,6 +2894,37 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
     ]
   end
 
+  attr :id, :string, required: true
+  attr :event, :string, required: true
+  attr :label, :string, required: true
+  attr :detail, :string, default: nil
+  attr :show_label, :boolean, default: false
+  attr :myself, :any, required: true
+  attr :disabled, :boolean, required: true
+
+  defp media_action_button(assigns) do
+    ~H"""
+    <button
+      id={@id}
+      type="button"
+      phx-click={@event}
+      phx-target={@myself}
+      disabled={@disabled}
+      title={if @detail, do: "#{@label} · #{@detail}", else: @label}
+      aria-label={@label}
+      aria-describedby={if @detail, do: "#{@id}-detail"}
+      class={[
+        "inline-flex h-6 shrink-0 cursor-pointer items-center justify-center rounded-sm bg-stone-800 text-stone-400 hover:bg-stone-600 disabled:pointer-events-none disabled:opacity-50",
+        if(@show_label, do: "gap-1.5 px-2 text-xs font-medium", else: "w-6")
+      ]}
+    >
+      <.icon name="hero-sparkles" class="size-4 shrink-0" />
+      <span :if={@show_label}>{@label}</span>
+    </button>
+    <span :if={@detail} id={"#{@id}-detail"} class="sr-only">{@detail}</span>
+    """
+  end
+
   attr :current_space, :map, required: true
   attr :video_id, :string, required: true
   attr :generation_notice, :map, default: nil
@@ -2857,6 +2932,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
   attr :vtt_form, :map, default: nil
   attr :tracks, :list, required: true
   attr :generated_tracks, :list, default: []
+  attr :description_drafts, :list, default: []
   attr :audio_track_form, :map, default: nil
   attr :processing_uploaded_audio_track, :map, default: nil
   attr :uploads, :map, required: true
@@ -2874,7 +2950,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
 
     assigns =
       assigns
-      |> assign(:tracks, tracks)
+      |> assign(:tracks, tracks ++ assigns.description_drafts)
       |> assign(:generated_tracks, assigns.generated_tracks ++ pending_rows)
 
     assigns = assign(assigns, :language_options, language_options())
@@ -2909,17 +2985,73 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
 
     ~H"""
     <div id={"#{@control_prefix}-settings"}>
-      <.settings_header title={@heading} addable phx-click={@events.add} phx-target={@myself} />
+      <.settings_header
+        title={@heading}
+        addable={@kind == :audio_track}
+        phx-click={if @kind == :audio_track, do: @events.add}
+        phx-target={@myself}
+      />
       <div class="p-3 space-y-2 text-sm text-stone-400">
         <div
-          :if={@generation_notice && is_nil(@audio_track_form)}
+          :if={match?(%{manual?: true}, @generation_notice)}
+          id="audio-description-empty"
+          phx-window-focus="refresh_description_notice"
+          phx-target={@myself}
+        >
+          <.media_action_button
+            id="generate-audio-description"
+            event="generate_audio_description"
+            label={gettext("Generate audio description")}
+            show_label
+            detail={
+              [
+                gettext("Uses the original video language"),
+                @generation_notice.detail,
+                if(@generation_notice.detail, do: gettext("A text draft also uses credits."))
+              ]
+              |> Enum.reject(&is_nil/1)
+              |> Enum.join(" · ")
+            }
+            myself={@myself}
+            disabled={!@generation_notice.ready?}
+          />
+          <p
+            :if={@generation_notice.failure}
+            id="ad-generation-result"
+            class="mt-1 text-xs text-stone-400"
+            aria-live="polite"
+          >
+            {if @generation_notice.failure == :no_description_fits,
+              do: gettext("Mave could not fit a spoken description into this video."),
+              else: gettext("Audio description could not be generated. Try again.")}
+          </p>
+        </div>
+        <div
+          :if={match?(%{manual?: true, ready?: false}, @generation_notice)}
+          id="ad-generation-credit"
+          class="flex flex-wrap items-baseline gap-x-2 gap-y-1 text-xs"
+          aria-live="polite"
+        >
+          <span>{@generation_notice.detail}</span>
+          <.link
+            :if={@generation_notice.purchase_path}
+            href={@generation_notice.purchase_path}
+            target="_blank"
+            rel="noopener"
+            class="underline hover:text-stone-300"
+          >
+            {@generation_notice.purchase_label}
+          </.link>
+        </div>
+        <div
+          :if={@generation_notice && !@generation_notice.manual? && is_nil(@audio_track_form)}
           id="ad-generation-notice"
           phx-window-focus="refresh_description_notice"
           phx-target={@myself}
           class="rounded-sm bg-stone-800/70 text-xs"
           aria-live="polite"
         >
-          <div class="px-2 py-2">
+          <div :if={@generation_notice.title} class="px-2 py-2">
             <p class="font-medium">{@generation_notice.title}</p>
             <p class="mt-1 leading-4 text-stone-400/85">{@generation_notice.detail}</p>
           </div>
@@ -3047,8 +3179,8 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
         />
 
         <%= if @audio_track_form && @audio_track_form.mode == :new do %>
-          <div class="w-full flex items-center">
-            <div class="flex-grow border-r border-stone-900 pr-2">
+          <div id={"new-#{@control_prefix}-row"} class="w-full flex items-center">
+            <div class="min-w-0 flex-1 border-r border-stone-900 pr-2">
               <form
                 id={"new-#{@control_prefix}-form"}
                 phx-change={@events.change}
@@ -3241,12 +3373,11 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
               </form>
             </div>
 
-            <button
+            <.media_action_button
               :if={@source && SubtitleTranslationWorker.available?(@current_space)}
               id="generate-subtitle-translation"
-              type="button"
-              phx-click="translate_subtitle"
-              phx-target={@myself}
+              event="translate_subtitle"
+              myself={@myself}
               disabled={
                 blank_to_nil(@subtitle_form.language) == nil or
                   Enum.any?(
@@ -3254,12 +3385,8 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
                     &(&1.language == @subtitle_form.language)
                   )
               }
-              title={gettext("Translate from %{language}", language: @source.label)}
-              aria-label={gettext("Translate from %{language}", language: @source.label)}
-              class="flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-sm bg-stone-800 text-stone-400 hover:bg-stone-600 disabled:pointer-events-none disabled:opacity-50"
-            >
-              <.icon name="hero-sparkles" class="size-4" />
-            </button>
+              label={gettext("Translate from %{language}", language: @source.label)}
+            />
             <form
               id="new-subtitle-upload-form"
               phx-change="noop"
@@ -4186,7 +4313,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
   end
 
   defp description_fit_message(_),
-    do: gettext("The last audio update could not fit a line. Save again to check its timing.")
+    do: gettext("A line did not fit when generating audio.")
 
   defp subtitle_editor_error(:incomplete_description),
     do: gettext("Each spoken line needs a start time and text.")

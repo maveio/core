@@ -10,6 +10,8 @@ defmodule MaveCore.AudioDescription.DescriptionDocument do
   @later 2.0
   @breath 0.15
 
+  def max_moments, do: @max_moments
+
   def from_vtt(document) do
     Enum.map(SubtitleDocument.cues(document), fn cue ->
       %{"id" => cue.id, "start" => cue.start_seconds, "text" => cue.text}

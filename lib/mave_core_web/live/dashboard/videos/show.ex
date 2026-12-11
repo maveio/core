@@ -152,7 +152,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.Show do
          } = event},
         %{assigns: %{current_space: %{id: space_id}, resource_embed: %{id: embed_id}}} = socket
       )
-      when status in ["published", "failed"] do
+      when status in ["published", "failed", "does_not_fit"] do
     if socket.assigns.settings_open do
       send_update(VideoSettingsComponent, id: "video-settings", audio_render: {render_id, status})
     end
@@ -163,6 +163,18 @@ defmodule MaveCoreWeb.Dashboard.Videos.Show do
           {VideoSettingsComponent, :audio_tracks_updated},
           put_flash(socket, :info, gettext("Description audio updated."))
         )
+
+      "does_not_fit" ->
+        if socket.assigns.settings_open do
+          {:noreply, socket}
+        else
+          {:noreply,
+           put_flash(
+             socket,
+             :error,
+             gettext("A description did not fit. Open the editor to adjust its text or timing.")
+           )}
+        end
 
       "failed" ->
         message =

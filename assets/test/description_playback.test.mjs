@@ -158,6 +158,15 @@ test('playing a moment seeks to its exact timestamp even during playback', async
   }
 })
 
+test('a description draft plays the original audio without selecting an AD track', async () => {
+  let played = false
+  const player = { paused: true, muted: true, play() { played = true } }
+  await DescriptionPlaybackHook.toggle.call({ player, original: true, sync() {} }, 2)
+  assert.equal(player.currentTime, 2)
+  assert.equal(player.muted, false)
+  assert.equal(played, true)
+})
+
 test('rapid timestamp nudges advance in milliseconds and reset after a pause or reversal', () => {
   const sizes = [1, 10, 100, 1000]
   let step = null

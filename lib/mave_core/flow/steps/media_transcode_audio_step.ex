@@ -10,6 +10,7 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeAudioStep do
   @behaviour MaveCore.Flow.Step
 
   alias MaveCore.EncodingBooster
+  alias MaveCore.AudioDescription
   alias MaveCore.Flow.Steps.Support, as: StepSupport
   alias MaveCore.Languages
   alias MaveCore.Media.{Signature, Storage}
@@ -79,6 +80,7 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeAudioStep do
         step_id: step_id,
         space_hash: space_hash,
         mode: mode,
+        description_source?: params["description_source"] == true,
         progress_reporter: Map.get(context, :progress_reporter),
         encoding_booster_dispatch: Map.get(context, :encoding_booster_dispatch),
         encoding_booster_fallback_code: Map.get(context, :encoding_booster_fallback_code)
@@ -199,13 +201,7 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeAudioStep do
       })
 
     with {:ok, key} <-
-           build_key(
-             transcode_context.embed_hash,
-             transcode_context.version,
-             transcode_context.codec,
-             transcode_context.container,
-             track_spec
-           ),
+           build_key(transcode_context, track_spec),
          {:ok, stored_audio, actual_mode, mode_meta} <-
            build_and_put_audio(transcode_context, track_spec, key, progress) do
       {:ok,
@@ -288,14 +284,7 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeAudioStep do
              progress
            ),
          {:ok, uri} <-
-           put_audio(
-             transcode_context.storage_adapter,
-             transcode_context.bucket,
-             key,
-             audio_body,
-             transcode_context.container,
-             transcode_context.region
-           ) do
+           put_audio(transcode_context, key, audio_body) do
       mode_meta =
         maybe_put_fallback(
           mode_meta,
@@ -851,10 +840,15 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeAudioStep do
   defp codec_args("opus"), do: {:ok, ["-c:a", "libopus", "-b:a", "96k"]}
   defp codec_args(other), do: {:error, {:unsupported_codec, other}}
 
-  defp build_key(embed_hash, version, codec, container, track_spec) do
-    with {:ok, embed_hash} <- StepSupport.require_binary(embed_hash, :embed_hash) do
-      filename = audio_filename(track_spec, codec, container)
-      {:ok, versioned_audio_key(embed_hash, version, filename)}
+  defp build_key(context, track_spec) do
+    with {:ok, embed_hash} <- StepSupport.require_binary(context.embed_hash, :embed_hash) do
+      filename = audio_filename(track_spec, context.codec, context.container)
+
+      if context.description_source? do
+        {:ok, "#{AudioDescription.work_prefix(embed_hash, context.version)}/source_#{filename}"}
+      else
+        {:ok, versioned_audio_key(embed_hash, context.version, filename)}
+      end
     end
   end
 
@@ -876,8 +870,11 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeAudioStep do
     end
   end
 
-  defp put_audio(storage_adapter, bucket, key, body, container, region) do
-    case storage_adapter.put_public(bucket, key, body, media_type(container), region) do
+  defp put_audio(context, key, body) do
+    %{storage_adapter: storage, bucket: bucket, container: container, region: region} = context
+    put = if context.description_source?, do: &storage.put/5, else: &storage.put_public/5
+
+    case put.(bucket, key, body, media_type(container), region) do
       {:ok, _body} -> {:ok, "s3://#{bucket}/#{key}"}
       {:error, reason} -> {:error, {:audio_upload_failed, reason}}
     end

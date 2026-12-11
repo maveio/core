@@ -1654,6 +1654,7 @@ defmodule MaveCoreWeb.Live.Dashboard.Videos.ShowTest do
     stop_live_view(reloaded_view)
   end
 
+  @tag :text_editor
   test "empty audio description settings are only shown when the space enables the feature", %{
     conn: conn
   } do
@@ -1668,7 +1669,7 @@ defmodule MaveCoreWeb.Live.Dashboard.Videos.ShowTest do
     space |> Ecto.Changeset.change(audio_description_enabled: true) |> Repo.update!()
     {:ok, view, _html} = live(conn, "/videos/#{embed.id}")
     assert has_element?(view, "#audio-description-settings")
-    assert has_element?(view, "#audio-description-settings [phx-click=add_audio_description]")
+    refute has_element?(view, "#audio-description-settings [data-settings-control=add]")
     stop_live_view(view)
   end
 
@@ -2004,7 +2005,7 @@ defmodule MaveCoreWeb.Live.Dashboard.Videos.ShowTest do
     {:ok, view, _html} = live(conn, "/videos/#{embed.id}")
     assert has_element?(view, "#audio-description-settings")
     refute render(view) =~ "Upload a full audio mix"
-    assert has_element?(view, "#audio-description-settings [phx-click=add_audio_description]")
+    refute has_element?(view, "#audio-description-settings [data-settings-control=add]")
     assert has_element?(view, "#audio-description-replace-#{description.id}[aria-haspopup=menu]")
 
     assert has_element?(
@@ -2934,7 +2935,29 @@ defmodule MaveCoreWeb.Live.Dashboard.Videos.ShowTest do
     assert adjacent_vtt =~ "00:00:35.185 --> 00:00:35.685"
     assert adjacent_vtt =~ "00:00:35.685 --> 00:00:36.185"
     assert adjacent_vtt =~ "00:00:38.000 --> 00:00:38.500"
-    assert {:cancel, _} = save.("New description.", 39.9) |> worker.perform()
+    view |> element("#audio-description-edit-text-#{description.id}") |> render_click()
+    too_late = [%{"id" => "0", "start" => 39.9, "text" => "New description."}]
+
+    view
+    |> element("#description-document")
+    |> render_hook("change_description_document", %{moments: too_late})
+
+    Oban.Testing.with_testing_mode(:manual, fn ->
+      view
+      |> form("#subtitle-text-form", editor: %{document: Jason.encode!(too_late)})
+      |> render_submit()
+    end)
+
+    assert has_element?(view, "#save-description-document[disabled]", "Generating…")
+
+    failed_render_id = Repo.get!(AudioDescription, description.id).text_draft["render_id"]
+
+    failed_job =
+      Repo.one!(
+        from(j in Oban.Job, where: fragment("?->>'render_id' = ?", j.args, ^failed_render_id))
+      )
+
+    assert {:cancel, _} = worker.perform(failed_job)
     failed = Repo.get!(AudioDescription, description.id)
     assert failed.audio_filename == adjacent_track.audio_filename
     assert failed.text_draft["render_status"] == "does_not_fit"
@@ -2942,8 +2965,11 @@ defmodule MaveCoreWeb.Live.Dashboard.Videos.ShowTest do
     assert %{"start" => 39.9, "needed" => 0.5, "available" => 0.1, "boundary" => "video_end"} =
              failed.text_draft["fit_error"]
 
-    view |> element("#audio-description-edit-text-#{description.id}") |> render_click()
-    assert has_element?(view, "[role=status]", "0.1 s before the end of the video")
+    assert_eventually(fn ->
+      has_element?(view, "[role=status]", "0.1 s before the end of the video")
+    end)
+
+    refute render(view) =~ "Description audio could not be updated."
 
     view
     |> element("#description-document")
@@ -3384,6 +3410,7 @@ defmodule MaveCoreWeb.Live.Dashboard.Videos.ShowTest do
     conn: conn
   } do
     {conn, space} = authenticated_conn(conn)
+    space = space |> Ecto.Changeset.change(audio_description_enabled: true) |> Repo.update!()
 
     embed =
       video_embed_fixture(space, %{name: "Audio Original"})
@@ -3392,6 +3419,7 @@ defmodule MaveCoreWeb.Live.Dashboard.Videos.ShowTest do
     {:ok, view, _html} = live(conn, "/videos/#{embed.id}")
     assert has_element?(view, "mave-player")
     assert has_element?(view, ~s([id^="player-"][class*="min-h-"]))
+    assert has_element?(view, "#audio-description-settings")
 
     embed.asset.current_video
     |> Video.changeset(%{max_width: nil, max_height: nil, max_frame_rate: nil, max_bitrate: nil})
@@ -3417,6 +3445,8 @@ defmodule MaveCoreWeb.Live.Dashboard.Videos.ShowTest do
     refute has_element?(view, ~s([phx-value-title="poster"][phx-value-label="timecode"]))
     refute has_element?(view, "#thumbnail-preview")
     refute has_element?(view, "#settings-poster-time-form")
+    refute has_element?(view, "#audio-description-settings")
+    assert has_element?(view, "#audio-track-settings")
     assert has_element?(view, ~s([phx-value-title="poster"][phx-value-label="upload"]))
 
     payload = MaveCore.Embeds.get_video_dashboard_payload(space, embed)

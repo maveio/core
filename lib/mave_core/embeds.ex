@@ -647,10 +647,20 @@ defmodule MaveCore.Embeds do
         ),
       audio_tracks: audio_tracks,
       audio_descriptions: audio_descriptions,
+      audio_description_drafts:
+        MaveCore.Assets.list_audio_description_drafts(current_video && current_video.id),
       subtitles: subtitles,
       pending_media: pending_media,
+      description_generation_running:
+        match?(
+          %Run{status: status, input: %{"description_only" => true}}
+          when status in ["queued", "running"],
+          flow_run
+        ),
       skipped_description:
         PendingMedia.skipped_description(flow_run, current_video && current_video.id),
+      description_generation_failure:
+        PendingMedia.description_generation_failure(flow_run, current_video && current_video.id),
       renditions: renditions_for(current_video, flow_run),
       flow: flow_summary_for(flow_run)
     }
