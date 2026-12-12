@@ -13,10 +13,13 @@ defmodule MaveCoreWeb.Plugs.CORS do
   def call(conn, opts) do
     # Public components authenticate explicitly. Only anonymous metrics enables
     # credentials mode, because browsers require it for JSON sendBeacon requests.
+    conn |> put_origin(opts) |> respond(@allowed_methods)
+  end
+
+  def respond(conn, methods) do
     conn =
       conn
-      |> put_origin(opts)
-      |> put_resp_header("access-control-allow-methods", @allowed_methods)
+      |> put_resp_header("access-control-allow-methods", methods)
       |> put_resp_header("access-control-allow-headers", @allowed_headers)
       |> put_resp_header("access-control-max-age", "86400")
 
