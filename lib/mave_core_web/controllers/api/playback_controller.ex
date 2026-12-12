@@ -5,6 +5,7 @@ defmodule MaveCoreWeb.Api.PlaybackController do
   alias MaveCore.Playback
   alias MaveCore.Playback.Media
   alias MaveCoreWeb.Api.ImageController
+  alias MaveCoreWeb.PlaybackStream
 
   def show(conn, %{"id" => id, "path" => path} = params) do
     conn = private_response(conn)
@@ -31,14 +32,15 @@ defmodule MaveCoreWeb.Api.PlaybackController do
           %{"mave_id" => embed.space.hash <> embed.hash <> ext}
         )
       else
-        respond_media(conn, Media.response(embed, Enum.join(path, "/"), base, token, expires_at))
+        result = Media.response(embed, Enum.join(path, "/"), base, token, expires_at)
+        respond_media(conn, result, embed.space.hotlink_protection_enabled)
       end
     else
       _ -> send_resp(conn, 401, "Playback authorization required")
     end
   end
 
-  defp respond_media(conn, result) do
+  defp respond_media(conn, result, restricted?) do
     case result do
       {:ok, "application/json", body} ->
         conn |> put_resp_content_type("application/json") |> send_resp(200, body)
@@ -48,6 +50,9 @@ defmodule MaveCoreWeb.Api.PlaybackController do
 
       {:ok, "text/vtt", body} ->
         conn |> put_resp_content_type("text/vtt") |> send_resp(200, body)
+
+      {:redirect, url} when restricted? == true ->
+        PlaybackStream.serve(conn, url)
 
       {:redirect, url} ->
         redirect(conn, external: url)
