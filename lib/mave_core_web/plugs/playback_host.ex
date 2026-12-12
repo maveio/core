@@ -6,26 +6,15 @@ defmodule MaveCoreWeb.Plugs.PlaybackHost do
 
   alias MaveCore.Playback.URLs
   alias MaveCoreWeb.Api.PlaybackController
-  alias MaveCoreWeb.Plugs.CORS
 
   def init(opts), do: opts
 
   def call(conn, _opts) do
-    if URLs.playback_host?(conn.host), do: serve(conn), else: conn
-  end
-
-  defp serve(conn) do
-    conn = CORS.call(conn, [])
-
-    if conn.halted do
-      conn
-    else
-      dispatch(conn) |> halt()
-    end
+    if URLs.playback_host?(conn.host), do: dispatch(conn) |> halt(), else: conn
   end
 
   defp dispatch(%{method: method, path_info: [hash | path]} = conn)
-       when method in ["GET", "HEAD"] and path != [] do
+       when method in ["GET", "HEAD", "OPTIONS"] and path != [] do
     with {:ok, space_hash} <- URLs.space_hash(conn.host),
          true <- Regex.match?(~r/\A[A-Za-z0-9]{10}\z/, hash) do
       conn = fetch_query_params(conn)

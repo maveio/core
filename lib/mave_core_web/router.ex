@@ -82,13 +82,12 @@ defmodule MaveCoreWeb.Router do
   end
 
   scope "/api/v1", MaveCoreWeb do
-    pipe_through [:public_cors]
     get "/playback/media/:id/*path", Api.PlaybackController, :show, log: false
     options "/playback/media/:id/*path", Api.PlaybackController, :show, log: false
   end
 
   scope "/v1", MaveCoreWeb do
-    pipe_through [:api_host, :public_cors]
+    pipe_through [:api_host]
     get "/playback/media/:id/*path", Api.PlaybackController, :show, log: false
     options "/playback/media/:id/*path", Api.PlaybackController, :show, log: false
   end

@@ -244,7 +244,7 @@ defmodule MaveCoreWeb.Api.PlaybackControllerTest do
     conn =
       build_conn()
       |> put_req_header("authorization", "Bearer " <> token)
-      |> get(base <> "/v1/h264_hd.mp4")
+      |> Phoenix.ConnTest.get(base <> "/v1/h264_hd.mp4")
 
     assert conn.status == 302
     assert hd(get_resp_header(conn, "location")) =~ "v1/h264_hd.mp4"
@@ -289,17 +289,116 @@ defmodule MaveCoreWeb.Api.PlaybackControllerTest do
     end
   end
 
-  test "custom players can preflight bearer authorization" do
+  test "custom players can preflight bearer authorization", context do
+    {:ok, embed} = Embeds.create_video_embed(context.space)
+
     conn =
       build_conn()
       |> put_req_header("origin", "https://player.example.test")
       |> put_req_header("access-control-request-method", "GET")
       |> put_req_header("access-control-request-headers", "authorization")
-      |> options("/api/v1/playback/media/aaaaabbbbbccccc/playlist.m3u8")
+      |> options("/api/v1/playback/media/#{context.space.hash}#{embed.hash}/playlist.m3u8")
 
     assert conn.status == 204
     assert get_resp_header(conn, "access-control-allow-origin") == ["*"]
     assert hd(get_resp_header(conn, "access-control-allow-headers")) =~ "authorization"
+  end
+
+  describe "playback with hotlink protection" do
+    setup context do
+      Application.put_env(:mave_core, :playback_origin, "https://signed.example.test")
+      {:ok, embed} = Embeds.create_video_embed(context.space, %{visibility: :private})
+
+      {:ok, _} =
+        Embeds.begin_video_upload(context.space.hash, embed.hash, %{"title" => "video.mp4"})
+
+      Repo.insert!(%Spaces.Domain{space_id: context.space.id, domain: "player.example.org"})
+      context.space |> Ecto.Changeset.change(hotlink_protection_enabled: true) |> Repo.update!()
+      id = context.space.hash <> embed.hash
+
+      bases = [
+        "https://space-#{context.space.hash}.signed.example.test/#{embed.hash}",
+        "/api/v1/playback/media/#{id}",
+        "/v1/playback/media/#{id}"
+      ]
+
+      %{bases: bases, token: sign(context.read_key, %{"sub" => id})}
+    end
+
+    test "manifests, playlists and storyboards share the allowed origins", %{
+      bases: bases,
+      token: token
+    } do
+      for base <- bases,
+          file <- [
+            "manifest.json",
+            "playlist.m3u8",
+            "h264_hd_hls/playlist.m3u8",
+            "storyboard.vtt"
+          ],
+          origin <- ["https://player.example.org", "https://sub.player.example.org"] do
+        url = base <> "/" <> file
+
+        conn =
+          build_conn()
+          |> put_req_header("origin", origin)
+          |> Phoenix.ConnTest.get(url, %{token: token})
+
+        assert conn.status == 200
+        assert get_resp_header(conn, "access-control-allow-origin") == [origin]
+        assert get_resp_header(conn, "vary") == ["Origin"]
+        assert get_resp_header(conn, "cache-control") == ["private, no-store"]
+      end
+    end
+
+    test "a token does not override the domain restriction", %{bases: bases, token: token} do
+      for base <- bases,
+          file <- ["manifest.json", "playlist.m3u8", "storyboard.vtt"],
+          origin <- [
+            "null",
+            "https://player.example.org.evil.test",
+            "https://notplayer.example.org",
+            "https://sub.player.example.org:3000"
+          ] do
+        conn =
+          build_conn()
+          |> put_req_header("origin", origin)
+          |> Phoenix.ConnTest.get(base <> "/" <> file, %{token: token})
+
+        assert conn.status == 403
+        assert get_resp_header(conn, "access-control-allow-origin") == []
+        assert conn.resp_body == ""
+      end
+    end
+
+    test "preflight checks the origin and GET still requires authorization", %{
+      bases: bases,
+      token: token
+    } do
+      for base <- bases do
+        url = base <> "/storyboard.vtt"
+        origin = "https://player.example.org"
+        allowed = build_conn() |> put_req_header("origin", origin)
+        preflight = options(allowed, url)
+        assert preflight.status == 204
+        assert get_resp_header(preflight, "access-control-allow-origin") == [origin]
+
+        assert get_resp_header(preflight, "access-control-allow-methods") == [
+                 "GET, HEAD, OPTIONS"
+               ]
+
+        assert get(allowed, url).status == 401
+
+        denied =
+          build_conn() |> put_req_header("origin", "https://other.example.org") |> options(url)
+
+        assert denied.status == 403
+        assert get_resp_header(denied, "access-control-allow-origin") == []
+        direct = Phoenix.ConnTest.get(build_conn(), url, %{token: token})
+        assert direct.status == 200
+        assert get_resp_header(direct, "access-control-allow-origin") == []
+      end
+    end
   end
 
   test "space media host serves JWT playlists and keeps management routes closed", context do

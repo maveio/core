@@ -6,12 +6,22 @@ defmodule MaveCoreWeb.Api.PlaybackController do
   alias MaveCore.Playback.Media
   alias MaveCoreWeb.Api.ImageController
   alias MaveCoreWeb.PlaybackStream
+  alias MaveCoreWeb.Plugs.PlaybackCORS
 
   def show(conn, %{"id" => id, "path" => path} = params) do
     conn = private_response(conn)
-    token = params["token"] || bearer(conn)
+    embed = Playback.get_embed(id)
+    conn = PlaybackCORS.call(conn, embed)
 
-    with %Embed{} = embed <- Playback.get_embed(id),
+    if conn.halted do
+      conn
+    else
+      serve(conn, embed, path, params["token"] || bearer(conn))
+    end
+  end
+
+  defp serve(conn, embed, path, token) do
+    with %Embed{} <- embed,
          {:ok, expires_at} <- Playback.authorize(token, embed),
          true <- not Playback.protected?(embed) or Playback.available?(embed.space) do
       base = String.replace_suffix(conn.request_path, "/" <> Enum.join(path, "/"), "")
