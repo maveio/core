@@ -137,13 +137,19 @@ defmodule MaveCore.Embeds.PendingMedia do
       params = get_in(context.definitions, [step.step_id, "params"]) || %{}
       row = row(kind, step, params, context.language, context.run)
 
-      if materialized?(kind, row, context.current),
-        do: pending,
-        else: Map.update!(pending, kind, &(&1 ++ [row]))
+      rows = pending_rows(kind, row, context.run.input)
+      visible = Enum.reject(rows, &materialized?(kind, &1, context.current))
+      Map.update!(pending, kind, &(&1 ++ visible))
     else
       pending
     end
   end
+
+  defp pending_rows(:subtitles, row, %{"subtitle_sounds_enabled" => true}) do
+    [row, Map.merge(row, %{id: row.id <> "-sdh", label: row.label <> " (SDH)", sdh: true})]
+  end
+
+  defp pending_rows(_, row, _), do: [row]
 
   defp blocked?(id, kind, context, seen) do
     if MapSet.member?(seen, id) do
@@ -200,7 +206,13 @@ defmodule MaveCore.Embeds.PendingMedia do
   defp eligible?(_, _run, outputs), do: get_in(outputs, ["inspect_media", "has_audio"]) != false
 
   defp row(kind, step, params, detected, run) do
-    language = Languages.normalize_media_language(params["language"]) || detected
+    language =
+      if step.step_type == "ai.translate_subtitles" do
+        Languages.normalize_media_language(params["target_language"] || "en")
+      else
+        Languages.normalize_media_language(params["language"]) || detected
+      end
+
     name = Languages.spoken_language(language)
 
     %{
@@ -232,6 +244,13 @@ defmodule MaveCore.Embeds.PendingMedia do
   end
 
   defp row_state(_, _, _), do: :queued
+
+  defp materialized?(:subtitles, row, current) do
+    Enum.any?(Map.get(current, :subtitles, []), fn item ->
+      (is_nil(row.language) or item.language == row.language) and
+        Map.get(item, :sdh, false) == Map.get(row, :sdh, false)
+    end)
+  end
 
   defp materialized?(kind, row, current) do
     items = Map.get(current, kind, [])

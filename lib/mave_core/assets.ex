@@ -109,7 +109,7 @@ defmodule MaveCore.Assets do
          subtitle_id: subtitle.id,
          kind: :subtitle,
          language: subtitle.language,
-         label: subtitle.language,
+         label: if(subtitle.sdh, do: Subtitle.label(subtitle), else: subtitle.language),
          duration: embed.asset.current_video.duration,
          moments: DescriptionDocument.from_vtt(document),
          document: document,
@@ -383,16 +383,26 @@ defmodule MaveCore.Assets do
   def subtitle_source_language(%Video{} = video),
     do: normalize_language(video.language) || default_audio_language(video.id)
 
-  def publish_translated_subtitle(embed, video, target, body) do
+  def publish_translated_subtitles(embed, video, target, body, sdh_body) do
+    with {:ok, subtitle} <- store_translation(embed, video, target, body, false),
+         {:ok, _} <- store_translation(embed, video, target, sdh_body, true) do
+      update_subtitle_outputs(embed, subtitle, %{path: subtitle.path})
+    end
+  end
+
+  defp store_translation(_, _, _, nil, true), do: {:ok, nil}
+
+  defp store_translation(embed, video, target, body, sdh) do
+    track = Subtitle.track_key(target, %{sdh: sdh})
     region = embed.space.region || "default"
     bucket = Storage.bucket_for_space(embed.space.hash, region)
 
     key =
-      audio_source_key(embed.hash, Embeds.current_video_version(video), "subtitle_#{target}.vtt")
+      audio_source_key(embed.hash, Embeds.current_video_version(video), "subtitle_#{track}.vtt")
 
     with {:ok, _} <- storage_adapter().put_public(bucket, key, body, "text/vtt", region),
-         {:ok, subtitle} <- create_subtitle(%{video_id: video.id, language: target, path: key}),
-         {:ok, _} <- update_subtitle_outputs(embed, subtitle, %{path: key}),
+         {:ok, subtitle} <-
+           create_subtitle(%{video_id: video.id, language: target, path: key, sdh: sdh}),
          {:ok, _} <-
            %{embed_id: embed.id, subtitle_id: subtitle.id, path: key}
            |> SubtitleJsonWorker.new()
@@ -434,13 +444,21 @@ defmodule MaveCore.Assets do
     video = embed.asset.current_video
     version = Embeds.current_video_version(video)
     language = subtitle.language || "en"
-    key = audio_source_key(embed.hash, version, "subtitle_#{language}.json")
+
+    key =
+      audio_source_key(
+        embed.hash,
+        version,
+        "subtitle_#{Subtitle.track_key(language, subtitle)}.json"
+      )
 
     primary? =
       case normalize_language(video.language) || default_audio_language(video.id) do
         nil ->
           not Repo.exists?(
-            from(s in Subtitle, where: s.video_id == ^video.id and s.id != ^subtitle.id)
+            from(s in Subtitle,
+              where: s.video_id == ^video.id and not s.sdh and s.id != ^subtitle.id
+            )
           )
 
         source ->
@@ -448,7 +466,9 @@ defmodule MaveCore.Assets do
       end
 
     keys =
-      if primary?, do: [key, audio_source_key(embed.hash, version, "subtitle.json")], else: [key]
+      if primary? and not subtitle.sdh,
+        do: [key, audio_source_key(embed.hash, version, "subtitle.json")],
+        else: [key]
 
     with {:ok, previous} <- previous_subtitle_json(bucket, key, region) do
       body = SubtitleDocument.transcript_json(document, previous)
@@ -518,9 +538,9 @@ defmodule MaveCore.Assets do
       subtitle_source_key(
         embed.hash,
         Embeds.current_video_version(embed),
-        subtitle.language || "en"
+        Subtitle.track_key(subtitle.language || "en", subtitle)
       ),
-      "#{embed.hash}/subtitle_#{subtitle.language || "en"}.vtt"
+      "#{embed.hash}/subtitle_#{Subtitle.track_key(subtitle.language || "en", subtitle)}.vtt"
     ]
     |> Enum.uniq()
     |> Enum.find_value(fn key ->
@@ -994,10 +1014,11 @@ defmodule MaveCore.Assets do
              :language
            ),
          {:ok, region} <- require_binary(embed.space.region || "default", :region),
+         target = get_subtitle_for_video(attrs[:subtitle_id] || attrs["subtitle_id"], video.id),
          {:ok, copied} <-
            copy_subtitle_source(
              embed,
-             language,
+             Subtitle.track_key(language, target),
              source_bucket,
              source_key,
              region,
@@ -1052,7 +1073,12 @@ defmodule MaveCore.Assets do
 
       true ->
         with {:ok, copied} <-
-               copy_existing_subtitle_source(embed, subtitle, next_language, region) do
+               copy_existing_subtitle_source(
+                 embed,
+                 subtitle,
+                 Subtitle.track_key(next_language, subtitle),
+                 region
+               ) do
           {:ok, Map.put(attrs, :path, copied.key)}
         end
     end
@@ -1603,7 +1629,7 @@ defmodule MaveCore.Assets do
         existing =
           Subtitle
           |> where([subtitle], subtitle.video_id == ^video.id)
-          |> where([subtitle], subtitle.language == ^language)
+          |> where([subtitle], subtitle.language == ^language and not subtitle.sdh)
           |> Repo.one()
 
         case existing do
@@ -1964,7 +1990,8 @@ defmodule MaveCore.Assets do
           [
             %{
               "id" => subtitle.id,
-              "label" => Languages.spoken_language(language) || String.upcase(language),
+              "label" => Subtitle.label(subtitle),
+              "sdh" => subtitle.sdh,
               "language" => language,
               "path" => path,
               "default" => false
@@ -1977,11 +2004,15 @@ defmodule MaveCore.Assets do
     end)
   end
 
-  defp hls_subtitle_path(%Embed{} = embed, %Subtitle{path: path, language: language}, version)
+  defp hls_subtitle_path(
+         %Embed{} = embed,
+         %Subtitle{path: path, language: language} = subtitle,
+         version
+       )
        when is_binary(path) and path != "" do
     cond do
       legacy_rendition_key?(path) ->
-        "subtitle_#{language || "en"}.vtt"
+        "subtitle_#{Subtitle.track_key(language || "en", subtitle)}.vtt"
 
       String.starts_with?(path, "http://") or String.starts_with?(path, "https://") ->
         path
@@ -2042,11 +2073,18 @@ defmodule MaveCore.Assets do
     end
   end
 
-  defp subtitle_storage_key(%Embed{} = embed, %Subtitle{path: path, language: language}) do
+  defp subtitle_storage_key(
+         %Embed{} = embed,
+         %Subtitle{path: path, language: language} = subtitle
+       ) do
     if local_subtitle_path?(path) do
       path
     else
-      subtitle_source_key(embed.hash, Embeds.current_video_version(embed), language || "en")
+      subtitle_source_key(
+        embed.hash,
+        Embeds.current_video_version(embed),
+        Subtitle.track_key(language || "en", subtitle)
+      )
     end
   end
 

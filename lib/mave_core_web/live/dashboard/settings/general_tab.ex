@@ -200,7 +200,7 @@ defmodule MaveCoreWeb.Dashboard.Settings.GeneralTab do
           <.data_table_row id="automatic-subtitles-feature">
             <div class="w-full">
               <div class="flex items-center">
-                <span>{gettext("AI subtitles")}</span>
+                <span>{gettext("Automatic subtitles")}</span>
                 <.info_hover>
                   {gettext("New uploads get subtitles in the original language and English.")}
                   <span :if={UsageLimits.can_translate_subtitles?(@current_space) == :ok}>{Map.get(
@@ -243,7 +243,10 @@ defmodule MaveCoreWeb.Dashboard.Settings.GeneralTab do
           </.data_table_row>
           <.data_table_row :if={@features.audio_description_visible} id="audio-description-feature">
             <div>
-              <div>{gettext("Audio description")}</div>
+              <div>{gettext("Automatic accessibility")}</div>
+              <div class="text-xs text-stone-400 mt-1">
+                {gettext("Generate audio descriptions and sound captions (SDH).")}
+              </div>
               <div
                 :if={@features.audio_description_notice}
                 id="audio-description-notice"
@@ -254,7 +257,7 @@ defmodule MaveCoreWeb.Dashboard.Settings.GeneralTab do
             </div>
             <.info_hover>
               {gettext(
-                "New videos get spoken descriptions of what happens on screen, in the video’s language: an audio track with the descriptions mixed in, and a descriptions VTT."
+                "New uploads get spoken descriptions of what happens on screen in the original language. When automatic subtitles are on, a separate SDH track includes dialogue and sounds such as music and applause."
               )}
             </.info_hover>
             <:actions>
@@ -453,7 +456,7 @@ defmodule MaveCoreWeb.Dashboard.Settings.GeneralTab do
         >
           <.info_box>
             {gettext(
-              "Give AI subtitles spelling hints for names, technical terms, and phrases. Hints work best in English, and the model may still choose a different spelling."
+              "Add spelling hints for names, technical terms, and phrases in automatic subtitles. Hints work best in English, and the model may still choose a different spelling."
             )}
           </.info_box>
           <div class="mt-8">
@@ -655,7 +658,7 @@ defmodule MaveCoreWeb.Dashboard.Settings.GeneralTab do
         {:noreply,
          socket
          |> assign(:vocabulary_editor, nil)
-         |> put_flash(:error, gettext("AI subtitles are turned off for this space."))}
+         |> put_flash(:error, gettext("Automatic subtitles are turned off for this space."))}
     end
   end
 
@@ -743,7 +746,8 @@ defmodule MaveCoreWeb.Dashboard.Settings.GeneralTab do
          |> reload_state()}
 
       {:error, %Ecto.Changeset{}} ->
-        {:noreply, put_flash(socket, :error, gettext("Could not update audio description."))}
+        {:noreply,
+         put_flash(socket, :error, gettext("Could not update automatic accessibility."))}
 
       {:error, reason} ->
         copy = UsageLimits.restriction_copy(:audio_description, reason)
@@ -752,7 +756,11 @@ defmodule MaveCoreWeb.Dashboard.Settings.GeneralTab do
          put_flash(
            socket,
            :error,
-           Map.get(copy, :error, gettext("Audio description isn't available for this space."))
+           Map.get(
+             copy,
+             :error,
+             gettext("Automatic accessibility isn't available for this space.")
+           )
          )}
     end
   end
@@ -964,7 +972,11 @@ defmodule MaveCoreWeb.Dashboard.Settings.GeneralTab do
           audio_description_visible: visible?,
           audio_description_disabled: not enabled?,
           audio_description_notice:
-            Map.get(copy, :notice, gettext("Audio description isn't available for this space."))
+            Map.get(
+              copy,
+              :notice,
+              gettext("Automatic accessibility isn't available for this space.")
+            )
         }
     end
   end

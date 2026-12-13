@@ -726,6 +726,11 @@ defmodule MaveCore.Flow.ManifestBuilder do
       dependency_outputs
       |> Enum.flat_map(fn {_step_id, output} ->
         case output do
+          %{"step_type" => step_type, "status" => "ok", "subtitles" => subtitles}
+          when step_type in ["ai.transcribe_audio", "ai.translate_subtitles"] and
+                 is_list(subtitles) ->
+            Enum.filter(subtitles, &is_map/1)
+
           %{
             "step_type" => step_type,
             "status" => "ok",
@@ -733,11 +738,6 @@ defmodule MaveCore.Flow.ManifestBuilder do
           }
           when step_type in ["ai.transcribe_audio", "ai.translate_subtitles"] ->
             [subtitle]
-
-          %{"step_type" => step_type, "status" => "ok", "subtitles" => subtitles}
-          when step_type in ["ai.transcribe_audio", "ai.translate_subtitles"] and
-                 is_list(subtitles) ->
-            Enum.filter(subtitles, &is_map/1)
 
           _ ->
             []

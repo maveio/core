@@ -10,11 +10,11 @@ defmodule MaveCore.PublicApi do
   alias MaveCore.Embeds
   alias MaveCore.Embeds.{Embed, Events, ManifestPublisher, SettingsSerializer}
   alias MaveCore.Flow
-  alias MaveCore.Languages
   alias MaveCore.Playback.URLs
   alias MaveCore.PublicHttpUrl
   alias MaveCore.Repo
   alias MaveCore.Spaces.Space
+  alias MaveCore.Transcription.Sdh
   alias MaveCore.Transcription.Vocabulary
 
   @default_per_page 15
@@ -720,15 +720,22 @@ defmodule MaveCore.PublicApi do
       %{
         language: subtitle.language,
         path: subtitle_public_url(space, embed, version, subtitle),
-        label: Languages.spoken_language(subtitle.language)
+        label: Subtitle.label(subtitle)
       }
     end)
   end
 
-  defp subtitle_public_url(%Space{} = space, %Embed{} = embed, version, %{
-         path: path,
-         language: language
-       }) do
+  defp subtitle_public_url(
+         %Space{} = space,
+         %Embed{} = embed,
+         version,
+         %{
+           path: path,
+           language: language
+         } = subtitle
+       ) do
+    language = Subtitle.track_key(language, subtitle)
+
     cond do
       external_url?(path) ->
         path
@@ -915,6 +922,8 @@ defmodule MaveCore.PublicApi do
   end
 
   defp build_run_input(%Space{} = space, %Embed{} = embed, input_url, params) do
+    audio_description = AudioDescription.run_input(space)
+
     %{
       "space_hash" => space.hash,
       "embed_hash" => embed.hash,
@@ -924,13 +933,14 @@ defmodule MaveCore.PublicApi do
       "source_content_type" => Map.get(params, "filetype") || Map.get(params, "content_type"),
       "language" => Map.get(params, "language"),
       "priority" => input_url_priority(space, params),
+      "subtitle_sounds_enabled" => Sdh.enabled?(space, audio_description),
       "subtitle_vocabulary" => Vocabulary.snapshot(space),
       "automatic_subtitles_enabled" => space.automatic_subtitles_enabled,
       "durable_source_required" => true,
       "version" => current_video_version(embed)
     }
     |> then(fn input ->
-      case AudioDescription.run_input(space) do
+      case audio_description do
         nil -> input
         audio_description -> Map.put(input, "audio_description", audio_description)
       end

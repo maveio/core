@@ -191,6 +191,12 @@ COPY LICENSE THIRD_PARTY_NOTICES.md Dockerfile ./
 COPY deploy/licenses deploy/licenses
 RUN sh deploy/licenses/collect.sh /app /opt/mave-licenses
 
+# Development and release use different Python ABIs. Share the model and
+# requirements, then install native wheels against each image's interpreter.
+FROM scratch AS yamnet_assets
+ADD --chmod=0644 --checksum=sha256:e193da5676a2fdb7a3702c10fba62aa27d76f64e4534467443811c1a2ff1667d https://storage.googleapis.com/audioset/yamnet.tflite /yamnet.tflite
+COPY deploy/yamnet-requirements.txt /requirements.txt
+
 # Compose runs Mix from the mounted checkout and also needs media tools at runtime.
 FROM builder_base AS development
 
@@ -209,8 +215,20 @@ RUN apt-get update \
   && ffmpeg -hide_banner -loglevel error \
     -f lavfi -i color=c=black:s=16x16:d=0.04 -frames:v 1 -c:v libwebp -f null -
 
-# start a new build stage so that the final image will only contain
-# the compiled release and other runtime necessities
+COPY --from=yamnet_assets /requirements.txt /tmp/yamnet-requirements.txt
+RUN apt-get update && apt-get install -y --no-install-recommends python3-venv \
+  && rm -rf /var/lib/apt/lists/* \
+  && python3 -m venv /opt/yamnet \
+  && /opt/yamnet/bin/pip install --no-cache-dir --only-binary=:all: -r /tmp/yamnet-requirements.txt
+COPY --from=yamnet_assets /yamnet.tflite /opt/yamnet/yamnet.tflite
+
+FROM ${RUNNER_IMAGE} AS yamnet
+COPY --from=yamnet_assets /requirements.txt /tmp/yamnet-requirements.txt
+RUN apt-get update && apt-get install -y --no-install-recommends python3-venv ca-certificates \
+  && python3 -m venv /opt/yamnet \
+  && /opt/yamnet/bin/pip install --no-cache-dir --only-binary=:all: -r /tmp/yamnet-requirements.txt
+COPY --from=yamnet_assets /yamnet.tflite /opt/yamnet/yamnet.tflite
+
 FROM ${RUNNER_IMAGE} AS runtime_base
 
 # The base image includes Pebble, but this release runs under tini instead.
@@ -240,6 +258,7 @@ RUN apt-get update \
     locales \
     openssl \
     procps \
+    python3 \
     tini \
     zlib1g \
   && sed -i -e '/^mozilla\/emSign_ECC_Root_CA_-_G3.crt$/s/^/!/' \
@@ -248,6 +267,7 @@ RUN apt-get update \
   && apt-get clean \
   && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
 
+COPY --from=yamnet /opt/yamnet /opt/yamnet
 COPY --from=ffmpeg_builder /opt/ffmpeg /opt/ffmpeg
 COPY --from=builder_base /usr/local/bin/mave-media-sandbox /usr/local/bin/mave-media-sandbox
 COPY --from=builder_base /usr/local/bin/mave-media-broker /usr/local/bin/mave-media-broker

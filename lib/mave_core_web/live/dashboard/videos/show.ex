@@ -194,18 +194,18 @@ defmodule MaveCoreWeb.Dashboard.Videos.Show do
   end
 
   def handle_info(
-        {VideoSettingsComponent, {:subtitle_translation_queued, embed_id, language, state}},
+        {VideoSettingsComponent, {:subtitle_translation_queued, embed_id, args, state}},
         %{assigns: %{resource_embed: %{id: embed_id}, video: video}} = socket
       ) do
-    if Enum.any?(video.subtitles, &(&1.language == language)) do
+    if Enum.any?(video.subtitles, &(&1.language == args["target"] and not &1.sdh)) do
       {:noreply, socket}
     else
-      row = SubtitleTranslationWorker.pending_row(language, state)
+      rows = SubtitleTranslationWorker.pending_rows(args, state)
 
       video =
         update_in(
           video.pending_media.subtitles,
-          &Enum.uniq_by(&1 ++ [row], fn item -> item.id end)
+          &Enum.uniq_by(&1 ++ rows, fn item -> item.id end)
         )
 
       {:noreply, assign(socket, :video, video)}
@@ -228,7 +228,10 @@ defmodule MaveCoreWeb.Dashboard.Videos.Show do
       video = socket.assigns.video
 
       video =
-        update_in(video.pending_media.subtitles, &Enum.reject(&1, fn row -> row.id == row_id end))
+        update_in(
+          video.pending_media.subtitles,
+          &Enum.reject(&1, fn row -> row.id in [row_id, row_id <> "_sdh"] end)
+        )
 
       {:noreply,
        socket

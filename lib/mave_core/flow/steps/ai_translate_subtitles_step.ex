@@ -8,6 +8,7 @@ defmodule MaveCore.Flow.Steps.AiTranslateSubtitlesStep do
   alias MaveCore.Languages
   alias MaveCore.Media.Storage
   alias MaveCore.Transcription.LanguageDetector
+  alias MaveCore.Transcription.Sdh
   alias MaveCore.Transcription.SubtitleCues
 
   @target_language "en"
@@ -21,6 +22,20 @@ defmodule MaveCore.Flow.Steps.AiTranslateSubtitlesStep do
        step["id"] || "translate_subtitles",
        "automatic subtitles disabled",
        nil,
+       target
+     ), []}
+  end
+
+  def run(step, %{
+        dependency_outputs: %{"transcribe_audio" => %{"subtitles" => [%{"sdh" => true}]} = source}
+      }) do
+    target = get_in(step, ["params", "target_language"]) || @target_language
+
+    {:ok,
+     skipped_output(
+       step["id"] || "translate_subtitles",
+       "no dialogue",
+       source["language"],
        target
      ), []}
   end
@@ -70,10 +85,14 @@ defmodule MaveCore.Flow.Steps.AiTranslateSubtitlesStep do
              target_language,
              run_input["subtitle_vocabulary"] || []
            ),
-         {:ok, subtitle_body} <-
-           translation_to_vtt(translation, transcription_duration(transcription)),
-         {:ok, subtitle_json} <-
-           translation_to_json(translation, transcription_duration(transcription)),
+         cues =
+           SubtitleCues.from_transcription(translation, transcription_duration(transcription)),
+         {:ok, subtitle_body} <- SubtitleCues.to_vtt(cues),
+         subtitle_json =
+           Jason.encode!(%{
+             "text" => String.trim(translation.text),
+             "segments" => SubtitleCues.json_segments(cues)
+           }),
          {:ok, key} <- build_subtitle_key(embed_hash, version, target_language),
          {:ok, uri} <- put_subtitle(storage_adapter, bucket, key, subtitle_body, region),
          {:ok, json_key} <- build_subtitle_json_key(embed_hash, version, target_language),
@@ -145,7 +164,11 @@ defmodule MaveCore.Flow.Steps.AiTranslateSubtitlesStep do
         }
       ]
 
-      {:ok, output, artifacts}
+      body =
+        {:generated, cues, transcribe_output["sound_duration"],
+         transcribe_output["sound_events"] || []}
+
+      Sdh.attach({:ok, output, artifacts}, body, run_input, {storage_adapter, bucket, region})
     else
       {:skip_translation, reason, skipped_source_language} ->
         {:ok, skipped_output(step_id, reason, skipped_source_language, target_language), []}
@@ -297,17 +320,6 @@ defmodule MaveCore.Flow.Steps.AiTranslateSubtitlesStep do
   end
 
   defp normalize_transcription(_), do: {:error, :empty_translation_input}
-
-  defp translation_to_vtt(translation, fallback_duration) do
-    translation |> SubtitleCues.from_transcription(fallback_duration) |> SubtitleCues.to_vtt()
-  end
-
-  defp translation_to_json(%{text: text} = translation, fallback_duration) when is_binary(text) do
-    cues = SubtitleCues.from_transcription(translation, fallback_duration)
-
-    {:ok,
-     Jason.encode!(%{"text" => String.trim(text), "segments" => SubtitleCues.json_segments(cues)})}
-  end
 
   defp normalize_segments(segments) when is_list(segments) do
     segments

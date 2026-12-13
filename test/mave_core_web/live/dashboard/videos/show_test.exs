@@ -1745,6 +1745,7 @@ defmodule MaveCoreWeb.Live.Dashboard.Videos.ShowTest do
             "embed_hash" => embed.hash,
             "version" => 0,
             "language" => "nl",
+            "subtitle_sounds_enabled" => true,
             "audio_description" => %{"languages" => ["original"]}
           }
         })
@@ -1763,6 +1764,9 @@ defmodule MaveCoreWeb.Live.Dashboard.Videos.ShowTest do
       end)
 
     {:ok, view, _} = live(conn, "/videos/#{embed.id}")
+
+    sub = Enum.find(step_runs, &(&1.step_id == "sub"))
+    assert has_element?(view, "#generated-#{sub.id}-sdh option[selected]", "Dutch (SDH)")
 
     for step <- step_runs do
       assert has_element?(
@@ -1886,12 +1890,78 @@ defmodule MaveCoreWeb.Live.Dashboard.Videos.ShowTest do
   defmodule SubtitleTranslatorStub do
     import ExUnit.Assertions
 
+    def translate(%{segments: [cue, sound]}, opts) do
+      assert sound.text == "[muziek]"
+      {:ok, %{segments: [translated]}} = translate(%{segments: [cue]}, opts)
+      {:ok, %{segments: [translated, %{sound | text: "[musique]"}]}}
+    end
+
     def translate(%{segments: [cue]}, opts) do
       assert opts[:source_language] == "nl"
-      assert opts[:target_language] == "fr"
+      assert opts[:target_language] in ["fr", "de"]
       assert cue.text == "Hallo wereld"
       {:ok, %{segments: [%{cue | text: "Bonjour le monde"}]}}
     end
+  end
+
+  @tag :subtitle_translation
+  test "one translation includes paired SDH only while sound captions are enabled", %{conn: conn} do
+    previous = Application.get_env(:mave_core, :subtitle_translation_provider)
+    Application.put_env(:mave_core, :subtitle_translation_provider, SubtitleTranslatorStub)
+    on_exit(fn -> restore_env(:subtitle_translation_provider, previous) end)
+    {_, space} = authenticated_conn(conn)
+
+    embed =
+      video_embed_fixture(space, %{name: "Paired tracks"})
+      |> Repo.preload(asset: [:current_video])
+
+    video = embed.asset.current_video |> Ecto.Changeset.change(language: "nl") |> Repo.update!()
+    bucket = Storage.bucket_for_space(space.hash, space.region)
+    body = "WEBVTT\n\n00:00:01.000 --> 00:00:03.000 align:start\nHallo wereld\n"
+    sdh_body = body <> "\n00:00:04.000 --> 00:00:06.000\n[muziek]\n"
+    worker = MaveCore.Workers.SubtitleTranslationWorker
+
+    insert_track = fn sdh, vtt ->
+      key = "#{embed.hash}/subtitle_#{Subtitle.track_key("nl", %{sdh: sdh})}.vtt"
+      {:ok, _} = FlowStorageAdapterStub.put_public(bucket, key, vtt, "text/vtt", space.region)
+      Repo.insert!(%Subtitle{video_id: video.id, language: "nl", path: key, sdh: sdh})
+    end
+
+    source = insert_track.(false, body)
+    enabled = space |> Ecto.Changeset.change(audio_description_enabled: true) |> Repo.update!()
+
+    Oban.Testing.with_testing_mode(:manual, fn ->
+      assert {:ok, missing} = worker.enqueue(embed, source.id, "it")
+      refute missing.args["sdh_source_id"]
+      sdh = insert_track.(true, sdh_body)
+      assert {:ok, job} = worker.enqueue(embed, source.id, "fr")
+      assert job.args["quantity"] == String.length("Hallo wereld")
+      assert job.args["sdh_source_id"] == sdh.id
+
+      assert [%{sdh: false}, %{sdh: true, label: "French (SDH)"}] =
+               worker.pending(video) |> Enum.filter(&(&1.language == "fr"))
+
+      assert :ok = worker.perform(job)
+
+      for {variant, expected} <- [{false, body}, {true, sdh_body}] do
+        track = Repo.get_by!(Subtitle, video_id: video.id, language: "fr", sdh: variant)
+        assert track.path == "#{embed.hash}/subtitle_#{Subtitle.track_key("fr", track)}.vtt"
+        assert {:ok, translated} = FlowStorageAdapterStub.get(bucket, track.path, space.region)
+
+        assert translated ==
+                 expected
+                 |> String.replace("Hallo wereld", "Bonjour le monde")
+                 |> String.replace("[muziek]", "[musique]")
+      end
+
+      assert {:ok, queued} = worker.enqueue(embed, source.id, "de")
+      enabled |> Ecto.Changeset.change(audio_description_enabled: false) |> Repo.update!()
+      assert {:ok, disabled} = worker.enqueue(embed, source.id, "es")
+      refute disabled.args["sdh_source_id"]
+      assert :ok = worker.perform(queued)
+      assert Repo.get_by(Subtitle, video_id: video.id, language: "de", sdh: false)
+      refute Repo.get_by(Subtitle, video_id: video.id, language: "de", sdh: true)
+    end)
   end
 
   @tag :subtitle_translation
@@ -1949,7 +2019,7 @@ defmodule MaveCoreWeb.Live.Dashboard.Videos.ShowTest do
       send(
         view.pid,
         {MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent,
-         {:subtitle_translation_queued, embed.id, "de", job.state}}
+         {:subtitle_translation_queued, embed.id, job.args, job.state}}
       )
 
       assert has_element?(
@@ -2401,6 +2471,55 @@ defmodule MaveCoreWeb.Live.Dashboard.Videos.ShowTest do
   end
 
   @tag :text_editor
+  test "SDH and dialogue tracks in the same language have separate editors and JSON", %{
+    conn: conn
+  } do
+    {conn, space} = authenticated_conn(conn)
+
+    embed =
+      video_embed_fixture(space, %{name: "Caption editing"})
+      |> Repo.preload(asset: [:current_video])
+
+    bucket = Storage.bucket_for_space(space.hash, space.region)
+
+    [plain, sdh] =
+      for sdh <- [false, true] do
+        key = "#{embed.hash}/subtitle_en#{if sdh, do: "_sdh"}.vtt"
+        text = if sdh, do: "[music]", else: "Hello"
+        body = "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\n#{text}\n"
+        {:ok, _} = FlowStorageAdapterStub.put_public(bucket, key, body, "text/vtt", space.region)
+
+        Repo.insert!(%Subtitle{
+          video_id: embed.asset.current_video_id,
+          language: "en",
+          path: key,
+          sdh: sdh
+        })
+      end
+
+    {:ok, view, _} = live(conn, "/videos/#{embed.id}")
+    assert has_element?(view, "#subtitle-language-#{plain.id} option[selected]", "English")
+    assert has_element?(view, "#subtitle-language-#{sdh.id} option[selected]", "English (SDH)")
+    view |> element("#subtitle-edit-text-#{sdh.id}") |> render_click()
+    assert has_element?(view, "#description-document[data-document*='[music]']")
+    assert :ok = MaveCore.Assets.publish_subtitle_json(embed.id, sdh.id, sdh.path)
+
+    assert {:ok, body} =
+             FlowStorageAdapterStub.get(
+               bucket,
+               "#{embed.hash}/subtitle_en_sdh.json",
+               space.region
+             )
+
+    assert body =~ "[music]"
+
+    assert {:error, _} =
+             FlowStorageAdapterStub.get(bucket, "#{embed.hash}/subtitle_en.json", space.region)
+
+    assert {:error, _} =
+             FlowStorageAdapterStub.get(bucket, "#{embed.hash}/subtitle.json", space.region)
+  end
+
   test "subtitle editor saves text and timings, confirms discard and rejects stale edits", %{
     conn: conn
   } do

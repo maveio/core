@@ -275,7 +275,7 @@ defmodule MaveCore.Flow.Steps.MediaBuildHlsMasterStep do
       is_nil(subtitle["playlist_path"]) and is_nil(subtitle["source_path"])
     end)
     |> Enum.uniq_by(fn subtitle ->
-      {subtitle["language"], subtitle["playlist_path"]}
+      {subtitle["language"], subtitle["sdh"], subtitle["playlist_path"]}
     end)
     |> Enum.sort_by(fn subtitle ->
       {if(subtitle["default"], do: 0, else: 1), subtitle["name"] || ""}
@@ -366,6 +366,7 @@ defmodule MaveCore.Flow.Steps.MediaBuildHlsMasterStep do
     %{
       "id" => first_map_value(subtitle, ["id", "language"], language),
       "name" => first_map_value(subtitle, ["label", "name"], language),
+      "sdh" => subtitle["sdh"] == true,
       "language" => language,
       "default" => normalize_boolean(map_get(subtitle, "default"), false),
       "playlist_path" => relative_media_path(playlist_path, embed_hash, version),
@@ -464,7 +465,8 @@ defmodule MaveCore.Flow.Steps.MediaBuildHlsMasterStep do
       |> to_string()
       |> String.replace(~r/[^a-zA-Z0-9_-]/, "_")
 
-    "subtitle_#{identifier}_hls/playlist.m3u8"
+    suffix = if subtitle["sdh"], do: "_sdh", else: ""
+    "subtitle_#{identifier}#{suffix}_hls/playlist.m3u8"
   end
 
   defp subtitle_playlist_body(source_path, duration) do
@@ -615,6 +617,12 @@ defmodule MaveCore.Flow.Steps.MediaBuildHlsMasterStep do
       ~s(URI="#{escape_attr(subtitle["playlist_path"] || "")}")
     ]
 
+    characteristics =
+      if subtitle["sdh"],
+        do:
+          "public.accessibility.transcribes-spoken-dialog,public.accessibility.describes-music-and-sound"
+
+    attrs = append_quoted_attr(attrs, "CHARACTERISTICS", characteristics)
     "#EXT-X-MEDIA:#{Enum.join(attrs, ",")}"
   end
 

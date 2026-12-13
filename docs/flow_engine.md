@@ -220,6 +220,28 @@ English. Detection uses `MISTRAL_API_KEY`; applications can supply a
 `:language_detection_model`. See
 [`LanguageDetector`](../lib/mave_core/transcription/language_detector.ex) for the interface.
 
+## Sound captions
+
+Enable **Automatic accessibility** under General settings for a space with automatic
+subtitles enabled. New uploads snapshot this choice as `subtitle_sounds_enabled`.
+The audio worker runs YAMNet on the primary track. When a sound fits a gap of at least one second, a separate SDH track includes
+the dialogue and sound captions. Each track has its own VTT and JSON files.
+For languages without built-in labels, the configured subtitle translator
+localizes the distinct sound names used in the track. The English translation step reuses the
+detected events and translated dialogue to build the English SDH track. Speech
+timing and reading holds take priority. Detection failures fall back to speech.
+
+When adding a language from the dashboard, the translation job also translates
+the original SDH track if Automatic accessibility is enabled and the target has no SDH
+track yet. Shared dialogue is translated once. Both tracks retain their own
+timing and settings. This does not run sound detection again.
+
+The release image includes the model and CPU runtime. For native development,
+set `MAVE_YAMNET_DIR` on the worker to a Python virtual environment containing
+`bin/python` and `yamnet.tflite` at its root. Use `deploy/yamnet-requirements.txt` and the model URL and
+checksum in the `yamnet_assets` stage of the Dockerfile. The classifier reads only
+decoded mono PCM from FFmpeg and needs no network access.
+
 ## Debugging
 
 For deterministic local tests, provide `source_body` with

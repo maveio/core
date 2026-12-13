@@ -494,12 +494,15 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
 
     case result do
       {:ok, job} ->
-        notify_parent({:subtitle_translation_queued, socket.assigns.embed.id, target, job.state})
+        notify_parent(
+          {:subtitle_translation_queued, socket.assigns.embed.id, job.args, job.state}
+        )
+
         {:noreply, assign(socket, :subtitle_form, nil)}
 
       {:error, :automatic_subtitles_disabled} ->
         {:noreply,
-         put_flash(socket, :error, gettext("AI subtitles are turned off for this space."))}
+         put_flash(socket, :error, gettext("Automatic subtitles are turned off for this space."))}
 
       {:error, {:unavailable, message}} when is_binary(message) ->
         {:noreply, put_flash(socket, :error, message)}
@@ -2627,7 +2630,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
               disabled
             >
               {Phoenix.HTML.Form.options_for_select(
-                @language_options,
+                subtitle_options(@language_options, @subtitle),
                 Map.get(@subtitle, :language) || ""
               )}
             </select>
@@ -3309,7 +3312,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
                   id={"subtitle-language-#{subtitle.id}"}
                   name="subtitle[language]"
                   value={subtitle.language}
-                  options={@language_options}
+                  options={subtitle_options(@language_options, subtitle)}
                 />
               </div>
             </form>
@@ -3382,7 +3385,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
                 blank_to_nil(@subtitle_form.language) == nil or
                   Enum.any?(
                     @subtitles ++ @generated_tracks,
-                    &(&1.language == @subtitle_form.language)
+                    &(&1.language == @subtitle_form.language and not Map.get(&1, :sdh, false))
                   )
               }
               label={gettext("Translate from %{language}", language: @source.label)}
@@ -3964,7 +3967,9 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
     planned_rows =
       renditions
       |> Enum.map(fn rendition ->
-        key = Map.get(rendition, :language) || Map.get(rendition, :id)
+        key =
+          {Map.get(rendition, :language) || Map.get(rendition, :id),
+           Map.get(rendition, :sdh, false)}
 
         {key,
          %{
@@ -3983,7 +3988,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
       language = Map.get(subtitle, :language)
       label = Map.get(subtitle, :label) || Languages.spoken_language(language) || language
 
-      Map.put(rows, language || Map.get(subtitle, :id), %{
+      Map.put(rows, {language || Map.get(subtitle, :id), Map.get(subtitle, :sdh, false)}, %{
         progress: 100,
         status: "succeeded",
         size: nil,
@@ -4018,8 +4023,16 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
   @preferred_media_languages ~w(nl en fr de es it pt da fi no sv pl cs el ro uk)
   defp original_subtitle(video) do
     language = get_in(video, [:original, :language])
-    if language, do: Enum.find(video.subtitles, &(&1.language == language))
+
+    if language,
+      do: Enum.find(video.subtitles, &(&1.language == language and not Map.get(&1, :sdh, false)))
   end
+
+  defp subtitle_options(options, %{sdh: true}) do
+    Enum.map(options, fn {name, code} -> {name <> " (SDH)", code} end)
+  end
+
+  defp subtitle_options(options, _), do: options
 
   defp language_options, do: [{gettext("Language"), ""} | Languages.spoken_languages()]
 
@@ -4045,7 +4058,9 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
         aria-controls={"#{@id}-panel"}
         class="w-full h-6 items-center justify-between rounded-sm bg-stone-800 px-2 text-sm text-stone-400 cursor-pointer focus-visible:ring-1 focus-visible:ring-blue-500"
       >
-        <span class="min-w-0 truncate text-left">{Languages.spoken_language(@value) ||
+        <span class="min-w-0 truncate text-left">{Enum.find_value(@options, fn {name, code} ->
+          if code == @value, do: name
+        end) ||
           blank_to_nil(@value) || gettext("Language")}</span>
         <.icon name="hero-chevron-down" class="h-3 w-3 shrink-0" />
       </button>

@@ -169,6 +169,7 @@ defmodule MaveCore.Transcription.SubtitleCues do
         "text" => cue.text,
         "words" => words(cue)
       }
+      |> Map.merge(if Map.get(cue, :sound), do: %{"kind" => "sound"}, else: %{})
     end)
   end
 

@@ -18,6 +18,7 @@ defmodule MaveCore.Uploads do
   alias MaveCore.Spaces
   alias MaveCore.Spaces.Key
   alias MaveCore.Spaces.Space
+  alias MaveCore.Transcription.Sdh
   alias MaveCore.Transcription.Vocabulary
   alias MaveCore.Uploads.Events
   alias MaveCore.UsageLimits
@@ -695,6 +696,7 @@ defmodule MaveCore.Uploads do
 
   defp build_run_input(upload, metadata, bucket, key, source_url, space_hash, embed_hash, embed) do
     space = upload_space(embed, space_hash)
+    audio_description = AudioDescription.run_input(space)
     {ffmpeg_url, public_url} = public_upload_urls(embed, bucket, key)
 
     region =
@@ -727,10 +729,11 @@ defmodule MaveCore.Uploads do
           present(metadata, "callback_url") ||
             present(metadata, "webhook_url") ||
             present(metadata, "notify_webhook_url"),
+        "subtitle_sounds_enabled" => Sdh.enabled?(space, audio_description),
         "subtitle_vocabulary" => Vocabulary.snapshot(space),
         "automatic_subtitles_enabled" =>
           !match?(%Space{automatic_subtitles_enabled: false}, space),
-        "audio_description" => AudioDescription.run_input(space)
+        "audio_description" => audio_description
       }
       |> Enum.reject(fn {_key, value} -> is_nil(value) end)
       |> Map.new()

@@ -15,6 +15,7 @@ defmodule MaveCore.Flow.Steps.AiTranscribeAudioStep do
   alias MaveCore.Languages
   alias MaveCore.Media.Storage
   alias MaveCore.Transcription.LanguageDetector
+  alias MaveCore.Transcription.Sdh
   alias MaveCore.Transcription.SubtitleCues
   alias MaveCore.Transcription.SubtitleDocument
 
@@ -65,8 +66,7 @@ defmodule MaveCore.Flow.Steps.AiTranscribeAudioStep do
 
     with {:ok, space_hash} <- StepSupport.require_binary(space_hash, :space_hash),
          {:ok, embed_hash} <- StepSupport.require_binary(embed_hash, :embed_hash),
-         {:ok, subtitle_body, subtitle_json, mode, mode_meta, detected_language,
-          transcription_text} <-
+         {:ok, body, mode, mode_meta, detected_language, transcription_text} <-
            build_subtitle_body(
              run_input,
              inspect_output,
@@ -76,15 +76,16 @@ defmodule MaveCore.Flow.Steps.AiTranscribeAudioStep do
              bucket,
              region,
              requested_language
-           ) do
-      {language, language_source, detection_attempted?} =
-        subtitle_language(
-          detected_language,
-          requested_language,
-          transcode_audio_output,
-          transcription_text
-        )
-
+           ),
+         {language, language_source, detection_attempted?} =
+           subtitle_language(
+             detected_language,
+             requested_language,
+             transcode_audio_output,
+             transcription_text
+           ),
+         {:ok, subtitle_body, subtitle_json} <-
+           render_subtitles(body, transcription_text, run_input) do
       label = normalize_label(Map.get(run_input, "transcription_label"), language)
 
       output =
@@ -118,6 +119,7 @@ defmodule MaveCore.Flow.Steps.AiTranscribeAudioStep do
           {language, label, subtitle_body, subtitle_json},
           output
         )
+        |> Sdh.attach(body, run_input, {storage_adapter, bucket, region})
       end
     end
     |> case do
@@ -142,6 +144,17 @@ defmodule MaveCore.Flow.Steps.AiTranscribeAudioStep do
   defp transcript_json(nil, vtt) do
     with {:ok, doc} <- SubtitleDocument.parse(vtt),
          do: {:ok, SubtitleDocument.transcript_json(doc, %{})}
+  end
+
+  defp publish_subtitles(_, {_, hash, version}, {language, label, nil, _}, output) do
+    with {:ok, key} <- build_subtitle_key(hash, version, language) do
+      {:ok,
+       Map.merge(output, %{
+         "subtitle_key" => key,
+         "subtitle" => %{"label" => label},
+         "subtitles" => []
+       }), []}
+    end
   end
 
   defp publish_subtitles(
@@ -216,12 +229,12 @@ defmodule MaveCore.Flow.Steps.AiTranscribeAudioStep do
        ) do
     cond do
       provided_text?(run_input["transcription_vtt"]) ->
-        {:ok, run_input["transcription_vtt"], nil, "input_vtt", %{}, requested_language, nil}
+        {:ok, run_input["transcription_vtt"], "input_vtt", %{}, requested_language, nil}
 
       is_list(run_input["transcription_segments"]) ->
         with {:ok, vtt_body} <- segments_to_vtt(run_input["transcription_segments"]) do
           transcript_text = transcript_text_from_segments(run_input["transcription_segments"])
-          {:ok, vtt_body, nil, "input_segments", %{}, requested_language, transcript_text}
+          {:ok, vtt_body, "input_segments", %{}, requested_language, transcript_text}
         end
 
       provided_text?(run_input["transcription_text"]) ->
@@ -234,8 +247,7 @@ defmodule MaveCore.Flow.Steps.AiTranscribeAudioStep do
                run_input["transcription_text"]
                |> SubtitleCues.from_text(duration)
                |> SubtitleCues.to_vtt() do
-          {:ok, vtt_body, nil, "input_text", %{}, requested_language,
-           run_input["transcription_text"]}
+          {:ok, vtt_body, "input_text", %{}, requested_language, run_input["transcription_text"]}
         end
 
       true ->
@@ -272,9 +284,10 @@ defmodule MaveCore.Flow.Steps.AiTranscribeAudioStep do
              audio_key,
              region,
              provider_options
-           ),
-         {:ok, vtt_body} <- transcription_to_vtt(transcription, inspect_output),
-         {:ok, subtitle_json} <- transcription_to_json(transcription, inspect_output) do
+           ) do
+      duration = parse_float(inspect_output["duration"])
+      cues = SubtitleCues.from_transcription(transcription, duration)
+      events = Map.get(transcode_audio_output, "sound_events", [])
       language = normalize_optional_language(transcription[:language])
 
       meta =
@@ -282,7 +295,7 @@ defmodule MaveCore.Flow.Steps.AiTranscribeAudioStep do
         |> provider_mode_meta(transcription_provider)
         |> Map.put("transcription_input", transcription_input)
 
-      {:ok, vtt_body, subtitle_json, "mistral", meta, language, transcription[:text]}
+      {:ok, {:generated, cues, duration, events}, "mistral", meta, language, transcription[:text]}
     end
   end
 
@@ -330,21 +343,28 @@ defmodule MaveCore.Flow.Steps.AiTranscribeAudioStep do
     end
   end
 
-  defp transcription_to_vtt(transcription, inspect_output) do
-    transcription
-    |> SubtitleCues.from_transcription(parse_float(inspect_output["duration"]))
-    |> SubtitleCues.to_vtt()
+  defp render_subtitles(
+         {:generated, [], _, [_ | _]},
+         _,
+         %{"subtitle_sounds_enabled" => true} = input
+       ) do
+    if input["automatic_subtitles_enabled"] == false,
+      do: {:error, :empty_subtitle_segments},
+      else: {:ok, nil, nil}
   end
 
-  defp transcription_to_json(%{text: text} = transcription, inspect_output)
-       when is_binary(text) do
-    cues = SubtitleCues.from_transcription(transcription, parse_float(inspect_output["duration"]))
-
-    {:ok,
-     Jason.encode!(%{"text" => String.trim(text), "segments" => SubtitleCues.json_segments(cues)})}
+  defp render_subtitles({:generated, speech, _, _}, text, _) when is_binary(text) do
+    with {:ok, vtt} <- SubtitleCues.to_vtt(speech) do
+      {:ok, vtt,
+       Jason.encode!(%{
+         "text" => String.trim(text),
+         "segments" => SubtitleCues.json_segments(speech)
+       })}
+    end
   end
 
-  defp transcription_to_json(_, _), do: {:error, :empty_transcription_response}
+  defp render_subtitles(body, _, _) when is_binary(body), do: {:ok, body, nil}
+  defp render_subtitles(_, _, _), do: {:error, :empty_transcription_response}
 
   defp provider_mode_meta(%{language: language, text: text, segments: segments}, provider) do
     %{
