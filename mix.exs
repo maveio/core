@@ -75,7 +75,7 @@ defmodule MaveCore.MixProject do
       # Finch 0.24 closes abandoned HTTP/1 connections with Mint 1.11.
       {:finch, "~> 0.24.0"},
       # Keep consuming applications above the patched HTTP/1 and HTTP/2 baseline.
-      {:mint, ">= 1.11.0 and < 2.0.0"},
+      {:mint, ">= 1.12.0 and < 2.0.0"},
       {:castore, "~> 1.0.22"},
       # Override older transitive constraints to retain the upstream CA distrust.
       {:certifi, "~> 2.18.0", override: true},
