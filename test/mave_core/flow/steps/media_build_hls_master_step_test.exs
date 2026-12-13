@@ -108,6 +108,13 @@ defmodule MaveCore.Flow.Steps.MediaBuildHlsMasterStepTest do
               "label" => "Dutch",
               "language" => "nl",
               "path" => "s3://space-ubg50/LeDE9v86ye/subtitle_nl.vtt"
+            },
+            %{
+              "id" => "nl_sdh",
+              "language" => "nl",
+              "label" => "Dutch (SDH)",
+              "sdh" => true,
+              "path" => "s3://space-ubg50/LeDE9v86ye/subtitle_nl_sdh.vtt"
             }
           ]
         }
@@ -121,7 +128,7 @@ defmodule MaveCore.Flow.Steps.MediaBuildHlsMasterStepTest do
     assert output["uri"] == "s3://space-ubg50/LeDE9v86ye/playlist.m3u8"
     assert output["variant_count"] == 2
     assert output["audio_track_count"] == 1
-    assert output["subtitle_count"] == 1
+    assert output["subtitle_count"] == 2
     assert [%{name: "hls_master"}] = artifacts
 
     assert {:ok, playlist_body} =
@@ -134,6 +141,18 @@ defmodule MaveCore.Flow.Steps.MediaBuildHlsMasterStepTest do
     assert String.contains?(playlist_body, "TYPE=SUBTITLES")
     assert String.contains?(playlist_body, "SUBTITLES=\"subtitles\"")
     assert String.contains?(playlist_body, "URI=\"subtitle_nl_hls/playlist.m3u8\"")
+
+    assert playlist_body =~ "subtitle_nl_sdh_hls/playlist.m3u8"
+    assert playlist_body =~ "public.accessibility.describes-music-and-sound"
+
+    assert {:ok, sdh} =
+             FlowStorageAdapterStub.get(
+               "space-ubg50",
+               "LeDE9v86ye/subtitle_nl_sdh_hls/playlist.m3u8",
+               nil
+             )
+
+    assert sdh =~ "../subtitle_nl_sdh.vtt"
 
     assert subtitle_line =
              Enum.find(

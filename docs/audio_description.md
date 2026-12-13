@@ -2,7 +2,9 @@
 
 Audio description makes a video followable for blind and low-vision viewers: a
 voice describes what happens on screen. A space opts in under **Settings →
-Features → Audio description**. From then on, every new upload and reprocessing
+General → AI → Automatic accessibility**. With automatic subtitles enabled,
+this also turns on [sound captions](flow_engine.md#sound-captions).
+Every new upload and reprocessing
 run of a video can get one description in its detected
 spoken language (English when no language is known):
 

@@ -121,7 +121,7 @@ defmodule MaveCoreWeb.Dashboard.MediaFileController do
 
   defp subtitle_storage_keys(%Embed{} = embed, %Subtitle{} = subtitle) do
     version = Embeds.current_video_version(embed)
-    language = subtitle.language || "en"
+    language = Subtitle.track_key(subtitle.language || "en", subtitle)
 
     [
       local_subtitle_path(subtitle.path),
@@ -150,7 +150,7 @@ defmodule MaveCoreWeb.Dashboard.MediaFileController do
     "#{embed_hash}/subtitle_#{language}.vtt"
   end
 
-  defp subtitle_filename(%Subtitle{language: language}) when is_binary(language) do
+  defp subtitle_filename(%Subtitle{language: language} = subtitle) when is_binary(language) do
     filename =
       language
       |> String.trim()
@@ -158,7 +158,7 @@ defmodule MaveCoreWeb.Dashboard.MediaFileController do
 
     case filename do
       "" -> "subtitle.vtt"
-      value -> "#{value}.vtt"
+      value -> "#{Subtitle.track_key(value, subtitle)}.vtt"
     end
   end
 

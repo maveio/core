@@ -298,6 +298,14 @@ defmodule MaveCore.Flow.Steps.Support do
     end
   end
 
+  # Only the bundled classifier reads the decoded raw samples. Use the same
+  # environment filtering and process timeout as for other encoding commands.
+  def run_yamnet(root, pcm, output) do
+    script = Application.app_dir(:mave_core, "priv/yamnet.py")
+    args = ["-I", script, Path.join(root, "yamnet.tflite"), pcm, output]
+    do_run_media_cmd(Path.join(root, "bin/python"), args, media_command_timeout_ms([]), nil)
+  end
+
   def ffmpeg_progress(nil, _attributes), do: nil
 
   def ffmpeg_progress(progress_reporter, attributes)

@@ -388,6 +388,8 @@ defmodule MaveCore.Flow.Steps.AiDescribeVideoStep do
   end
 
   defp transcript_data(segments, duration) when is_list(segments) do
+    segments = Enum.reject(segments, &(&1["kind"] == "sound"))
+
     text =
       Enum.map_join(segments, "\n", fn segment ->
         "#{segment[:start] || segment["start"]}-#{segment[:end] || segment["end"]}: #{segment[:text] || segment["text"] || ""}"

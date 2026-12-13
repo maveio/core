@@ -7,7 +7,7 @@ defmodule MaveCore.Embeds do
 
   alias Ecto.Changeset
   alias MaveCore.Analytics.Video, as: VideoAnalytics
-  alias MaveCore.Assets.{Asset, AudioDescription, AudioTrack, Video}
+  alias MaveCore.Assets.{Asset, AudioDescription, AudioTrack, Subtitle, Video}
   alias MaveCore.Collections.{Collection, CollectionEmbed}
   alias MaveCore.EmbedId
   alias MaveCore.Workers.SubtitleTranslationWorker
@@ -555,12 +555,14 @@ defmodule MaveCore.Embeds do
     translations =
       current_video
       |> SubtitleTranslationWorker.pending()
-      |> Enum.reject(fn row -> Enum.any?(subtitles, &(&1.language == row.language)) end)
+      |> Enum.reject(fn row ->
+        Enum.any?(subtitles, &(&1.language == row.language and not &1.sdh))
+      end)
 
     Map.update!(
       pending_media,
       :subtitles,
-      &Enum.uniq_by(&1 ++ translations, fn row -> row.language end)
+      &Enum.uniq_by(&1 ++ translations, fn row -> {row.language, Map.get(row, :sdh, false)} end)
     )
   end
 
@@ -2565,6 +2567,7 @@ defmodule MaveCore.Embeds do
       codec_key: codec,
       language: language,
       label: normalize_rendition_value(map_get_any(rendition, "label")),
+      sdh: map_get_any(rendition, "sdh") == true,
       status: flow_rendition_status(rendition, progress_override),
       phase: phase,
       progress: normalize_progress(progress_override)
@@ -2655,9 +2658,16 @@ defmodule MaveCore.Embeds do
     %{
       id: subtitle.id,
       language: subtitle.language,
-      label:
-        Languages.spoken_language(subtitle.language) || String.upcase(subtitle.language || ""),
-      path: subtitle_public_url(bucket, subtitle.path, embed_hash, version, subtitle.language)
+      label: Subtitle.label(subtitle),
+      sdh: subtitle.sdh,
+      path:
+        subtitle_public_url(
+          bucket,
+          subtitle.path,
+          embed_hash,
+          version,
+          Subtitle.track_key(subtitle.language, subtitle)
+        )
     }
   end
 

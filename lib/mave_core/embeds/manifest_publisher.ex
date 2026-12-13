@@ -4,10 +4,9 @@ defmodule MaveCore.Embeds.ManifestPublisher do
   import Ecto.Query
 
   alias MaveCore.Assets
-  alias MaveCore.Assets.{AudioDescription, AudioTrack, Video}
+  alias MaveCore.Assets.{AudioDescription, AudioTrack, Subtitle, Video}
   alias MaveCore.Embeds
   alias MaveCore.Embeds.{Embed, SettingsSerializer}
-  alias MaveCore.Languages
   alias MaveCore.LegacyShortUUID
   alias MaveCore.Media.CdnCache
   alias MaveCore.Media.Storage
@@ -650,14 +649,14 @@ defmodule MaveCore.Embeds.ManifestPublisher do
     |> Enum.map(fn subtitle ->
       %{
         "language" => subtitle.language,
-        "label" => Languages.spoken_language(subtitle.language),
+        "label" => Subtitle.label(subtitle),
         "path" =>
           subtitle_public_url(
             bucket,
             subtitle.path,
             embed.hash,
             version,
-            subtitle.language,
+            Subtitle.track_key(subtitle.language, subtitle),
             subtitle.updated_at || subtitle.inserted_at
           )
       }

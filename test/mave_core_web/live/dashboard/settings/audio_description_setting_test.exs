@@ -4,8 +4,10 @@ defmodule MaveCoreWeb.Live.Dashboard.Settings.AudioDescriptionSettingTest do
   import Phoenix.LiveViewTest
 
   alias MaveCore.Accounts
+  alias MaveCore.AudioDescription
   alias MaveCore.Repo
   alias MaveCore.Spaces.Space
+  alias MaveCore.Transcription.Sdh
 
   defmodule PaidOnly do
     @behaviour MaveCore.UsageLimits
@@ -43,23 +45,36 @@ defmodule MaveCoreWeb.Live.Dashboard.Settings.AudioDescriptionSettingTest do
     {conn, space} = authenticated_conn(conn)
     {:ok, view, _html} = live(conn, "/settings")
 
-    assert has_element?(view, "#audio-description-feature")
+    assert has_element?(view, "#automatic-subtitles-feature", "Automatic subtitles")
+    assert has_element?(view, "#audio-description-feature", "Automatic accessibility")
     refute has_element?(view, "#audio-description-notice")
 
+    assert has_element?(view, "#audio-description-feature", "sound captions (SDH)")
+    refute has_element?(view, "#subtitle-sounds-toggle")
     assert space.automatic_subtitles_enabled
     refute space.audio_description_enabled
+    refute Sdh.enabled?(space, AudioDescription.run_input(space))
+    view |> element("#audio-description-toggle") |> render_click()
+    enabled = Repo.reload!(space)
+    assert Sdh.enabled?(enabled, AudioDescription.run_input(enabled))
+    view |> element("#audio-description-toggle") |> render_click()
     view |> element("#automatic-subtitles-toggle") |> render_click()
     refute Repo.get!(Space, space.id).automatic_subtitles_enabled
+    refute has_element?(view, "#subtitle-sounds-toggle")
 
     view |> element("#audio-description-toggle") |> render_click()
-    assert Repo.get!(Space, space.id).audio_description_enabled
+    audio_only = Repo.reload!(space)
+    assert audio_only.audio_description_enabled
+    refute Sdh.enabled?(audio_only, AudioDescription.run_input(audio_only))
     refute Repo.get!(Space, space.id).automatic_subtitles_enabled
 
     view |> element("#audio-description-toggle") |> render_click()
     refute Repo.get!(Space, space.id).audio_description_enabled
   end
 
-  test "edits custom vocabulary for this space while AI subtitles are enabled", %{conn: conn} do
+  test "edits custom vocabulary for this space while automatic subtitles are enabled", %{
+    conn: conn
+  } do
     {conn, space} = authenticated_conn(conn)
     {:ok, view, _} = live(conn, "/settings")
     view |> element("#edit-subtitle-vocabulary") |> render_click()

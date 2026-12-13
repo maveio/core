@@ -245,6 +245,7 @@ defmodule MaveCore.Transcription.MistralTranslator do
     - Return one JSON object keyed by the supplied IDs. Each value is the translated text for that ID.
     - Translate every ID separately, even when a sentence continues into the next segment.
     - Preserve meaning, tone, punctuation, and readable subtitle length.
+    - Translate bracketed sound descriptions and keep their square brackets.
     - Do not add explanations or markdown.
 
     Source language hint: #{language_name(source_language)}. If the text differs from this hint, translate the actual text.

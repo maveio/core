@@ -60,6 +60,128 @@ defmodule MaveCore.Flow.Steps.AiTranscribeAudioStepTest do
     assert Jason.decode!(json)["text"] == "Hallo wereld"
   end
 
+  test "sound captions respect speech, reading holds and the end of the video" do
+    ctx = language_context("nl", "Hallo")
+
+    Process.put(:language_test_response, %{
+      language: "nl",
+      text: "Hallo",
+      segments: [%{start: 2.0, end: 2.3, text: "Hallo"}]
+    })
+
+    events = [["music", 0.0, 3.0], ["phone", 2.4, 5.0], ["bark", 7.5, 9.0]]
+    ctx = put_in(ctx, [:dependency_outputs, "transcode_audio", "sound_events"], events)
+
+    assert {:ok, plain, _} = AiTranscribeAudioStep.run(%{}, ctx)
+
+    assert {:ok, json} =
+             FlowStorageAdapterStub.get("space-abcde", plain["subtitle_json_key"], nil)
+
+    assert [speech] = Jason.decode!(json)["segments"]
+
+    ctx = put_in(ctx, [:run_input, "subtitle_sounds_enabled"], true)
+    assert {:ok, output, _} = AiTranscribeAudioStep.run(%{}, ctx)
+
+    assert {:ok, json} =
+             FlowStorageAdapterStub.get("space-abcde", output["subtitle_json_key"], nil)
+
+    assert [^speech] = Jason.decode!(json)["segments"]
+    assert [plain_track, %{"label" => "Dutch (SDH)", "sdh" => true}] = output["subtitles"]
+    assert plain_track == plain["subtitle"]
+
+    assert {:ok, ^json} =
+             FlowStorageAdapterStub.get("space-abcde", output["subtitle_default_json_key"], nil)
+
+    assert {:ok, sdh} =
+             FlowStorageAdapterStub.get("space-abcde", "LanguageTest/subtitle_nl_sdh.json", nil)
+
+    assert [music, spoken, phone] = Jason.decode!(sdh)["segments"]
+    assert Map.delete(spoken, "id") == Map.delete(speech, "id")
+    assert music["end"] < speech["start"]
+    assert phone["start"] > speech["end"]
+    assert phone["kind"] == "sound"
+    assert phone["words"] == []
+    assert {:ok, vtt} = FlowStorageAdapterStub.get("space-abcde", output["subtitle_key"], nil)
+    refute vtt =~ "[muziek]"
+
+    assert {:ok, vtt} =
+             FlowStorageAdapterStub.get("space-abcde", "LanguageTest/subtitle_nl_sdh.vtt", nil)
+
+    assert vtt =~ "[muziek]"
+    assert vtt =~ "[telefoon rinkelt]"
+    refute vtt =~ "[hond blaft]"
+
+    previous = Application.get_env(:mave_core, :subtitle_translation_provider)
+    on_exit(fn -> restore_env(:subtitle_translation_provider, previous) end)
+    Application.put_env(:mave_core, :subtitle_translation_provider, __MODULE__.SoundTranslator)
+    ctx = put_in(ctx, [:dependency_outputs, "transcribe_audio"], output)
+    assert {:ok, translated, _} = AiTranslateSubtitlesStep.run(%{}, ctx)
+    assert [%{"label" => "English"}, %{"label" => "English (SDH)"}] = translated["subtitles"]
+
+    assert {:ok, english} =
+             FlowStorageAdapterStub.get("space-abcde", translated["subtitle_key"], nil)
+
+    assert english =~ "Hello"
+    refute english =~ "[music]"
+
+    assert {:ok, captions} =
+             FlowStorageAdapterStub.get("space-abcde", "LanguageTest/subtitle_en_sdh.vtt", nil)
+
+    assert captions =~ "[music]"
+    assert captions =~ "Hello"
+    assert captions =~ "[phone rings]"
+  end
+
+  test "stores both variants under the same video version without changing the default transcript" do
+    ctx = language_context("en", "Hello")
+
+    Process.put(:language_test_response, %{
+      language: "en",
+      text: "Hello",
+      segments: [%{start: 4.0, end: 5.0, text: "Hello"}]
+    })
+
+    ctx = put_in(ctx, [:run_input, "version"], 3)
+    ctx = put_in(ctx, [:run_input, "subtitle_sounds_enabled"], true)
+
+    ctx =
+      put_in(ctx, [:dependency_outputs, "transcode_audio", "sound_events"], [["music", 0.0, 3.0]])
+
+    assert {:ok, output, artifacts} = AiTranscribeAudioStep.run(%{}, ctx)
+    assert output["subtitle_key"] == "LanguageTest/v3/subtitle_en.vtt"
+    assert output["subtitle_default_json_key"] == "LanguageTest/v3/subtitle.json"
+
+    assert Enum.sort(Enum.map(artifacts, & &1.uri)) ==
+             Enum.sort(
+               for file <-
+                     ~w(subtitle.json subtitle_en.vtt subtitle_en.json subtitle_en_sdh.vtt subtitle_en_sdh.json),
+                   do: "s3://space-abcde/LanguageTest/v3/" <> file
+             )
+
+    assert {:ok, ^output, ^artifacts} = AiTranscribeAudioStep.run(%{}, ctx)
+  end
+
+  test "handles music without dialogue in the selected original language" do
+    ctx = language_context("en", "")
+    ctx = put_in(ctx, [:run_input, "subtitle_sounds_enabled"], true)
+
+    ctx =
+      put_in(ctx, [:dependency_outputs, "transcode_audio", "sound_events"], [["music", 0.0, 8.0]])
+
+    assert {:ok, output, _} = AiTranscribeAudioStep.run(%{}, ctx)
+    assert {:ok, vtt} = FlowStorageAdapterStub.get("space-abcde", output["subtitle_key"], nil)
+    assert vtt =~ "00:00:00.000 --> 00:00:03.000\n[music]"
+    previous = Application.get_env(:mave_core, :subtitle_translation_provider)
+    on_exit(fn -> restore_env(:subtitle_translation_provider, previous) end)
+    Application.put_env(:mave_core, :subtitle_translation_provider, __MODULE__.SoundTranslator)
+    ctx = put_in(ctx, [:run_input, "transcription_language"], "fr")
+    assert {:ok, output, _} = AiTranscribeAudioStep.run(%{}, ctx)
+    assert output["language"] == "fr"
+    assert {:ok, vtt} = FlowStorageAdapterStub.get("space-abcde", output["subtitle_key"], nil)
+    assert vtt =~ "[musique]"
+    assert_received {:sound_translation, "en", "fr"}
+  end
+
   test "produces subtitle artifact from transcription text" do
     step_definition = %{
       "id" => "transcribe_audio",
@@ -610,6 +732,17 @@ defmodule MaveCore.Flow.Steps.AiTranscribeAudioStepTest do
         }
       }
     }
+  end
+
+  defmodule SoundTranslator do
+    def translate(%{segments: [%{text: "Hallo"} = segment]}, _) do
+      {:ok, %{text: "Hello", segments: [%{segment | text: "Hello"}]}}
+    end
+
+    def translate(%{segments: [%{text: "music"} = segment]}, opts) do
+      send(self(), {:sound_translation, opts[:source_language], opts[:target_language]})
+      {:ok, %{segments: [%{segment | text: "musique"}]}}
+    end
   end
 
   defmodule LanguageProviderStub do

@@ -14,6 +14,7 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeAudioStep do
   alias MaveCore.Flow.Steps.Support, as: StepSupport
   alias MaveCore.Languages
   alias MaveCore.Media.{Signature, Storage}
+  alias MaveCore.Transcription.SoundCues
 
   @supported_modes ~w(auto copy ffmpeg)
 
@@ -268,7 +269,20 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeAudioStep do
          key,
          progress
        ) do
-    transcode_audio_with_booster(transcode_context, track_spec, key, progress)
+    with {:ok, stored, mode, meta} <-
+           transcode_audio_with_booster(transcode_context, track_spec, key, progress) do
+      meta =
+        sound_events(meta, transcode_context, track_spec, fn path ->
+          transcode_context.storage_adapter.download_to_file(
+            transcode_context.bucket,
+            key,
+            path,
+            transcode_context.region
+          )
+        end)
+
+      {:ok, stored, mode, meta}
+    end
   end
 
   defp build_and_put_audio(transcode_context, track_spec, key, progress) do
@@ -292,7 +306,27 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeAudioStep do
           transcode_context.encoding_booster_fallback_code
         )
 
+      mode_meta =
+        sound_events(
+          mode_meta,
+          transcode_context,
+          track_spec,
+          &StepSupport.write_tmp_file(&1, audio_body)
+        )
+
       {:ok, %{uri: uri, file_size: byte_size(audio_body)}, actual_mode, mode_meta}
+    end
+  end
+
+  defp sound_events(meta, context, track, write_audio) do
+    input = context.run_input
+
+    if context.step_id == "transcode_audio" and track["default_filename"] == true and
+         input["subtitle_sounds_enabled"] == true and
+         input["automatic_subtitles_enabled"] != false do
+      Map.put(meta, "sound_events", SoundCues.detect(write_audio))
+    else
+      meta
     end
   end
 

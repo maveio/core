@@ -5070,7 +5070,7 @@ defmodule MaveCore.Flow do
 
     step_runs
     |> Enum.flat_map(&successful_subtitles/1)
-    |> Enum.uniq_by(&(Map.get(&1, "language") || Map.get(&1, "path") || Map.get(&1, "src")))
+    |> Enum.uniq_by(&{&1["language"] || &1["path"] || &1["src"], &1["sdh"] == true})
     |> Enum.with_index()
     |> Enum.each(fn {subtitle, index} ->
       %Subtitle{}
@@ -5282,6 +5282,7 @@ defmodule MaveCore.Flow do
     %{
       video_id: video_id,
       language: normalized_track_language(subtitle["language"]),
+      sdh: subtitle["sdh"] == true,
       path: normalized_subtitle_path(subtitle["path"] || subtitle["src"])
     }
   end
