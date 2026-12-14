@@ -2309,6 +2309,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
     <div
       id="thumbnail-preview"
       phx-hook="thumbnail_preview"
+      data-mp4-src={@preview.mp4_src}
       data-preview-src={@preview.preferred_src}
       data-fallback-src={@preview.fallback_src}
       data-selected-time={@selected_time}
@@ -2330,15 +2331,27 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
 
         <div
           id="video_container"
+          phx-update="ignore"
           class="absolute top-0 left-0 h-full w-1/4 cursor-pointer overflow-hidden rounded-sm border border-white bg-stone-950 shadow shadow-black transition-transform duration-75 ease-out active:scale-105 active:cursor-col-resize"
         >
           <video
             muted
             playsinline
             preload="metadata"
-            poster={@video.preview_poster}
-            class="h-full w-full bg-black object-cover"
+            class="absolute inset-0 h-full w-full object-cover opacity-0"
           ></video>
+          <img
+            src={@video.thumbnail}
+            alt=""
+            draggable="false"
+            class="pointer-events-none absolute inset-0 h-full w-full object-cover"
+          />
+          <canvas
+            data-thumbnail-frame
+            aria-hidden="true"
+            hidden
+            class="pointer-events-none absolute inset-0 h-full w-full object-cover"
+          ></canvas>
         </div>
       </div>
     </div>
@@ -3705,23 +3718,34 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
 
   defp publish_button(assigns) do
     ~H"""
-    <div
-      id="settings-publish"
-      class={[
-        "w-full h-[calc(4rem+1px)] p-3 border-t border-stone-700/40 bg-stone-900",
-        !@has_changes && "hidden"
-      ]}
-      phx-click="publish"
-      phx-target={@myself}
-    >
-      <div class="w-full h-full bg-blue-600 hover:ring-1 ring-inset hover:ring-blue-500 active:bg-blue-700 rounded-sm flex items-center justify-center text-white pb-0.5 text-sm select-none cursor-pointer">
+    <div class={[
+      "w-full h-[calc(4rem+1px)] p-3 border-t border-stone-700/40 bg-stone-900",
+      !@has_changes && "hidden"
+    ]}>
+      <div class="relative h-full">
+        <button
+          id="settings-publish"
+          type="button"
+          phx-click="publish"
+          phx-target={@myself}
+          phx-disable-with={gettext("Publishing…")}
+          aria-live="polite"
+          class="peer h-full w-full cursor-pointer select-none rounded-sm bg-blue-600 pb-0.5 text-sm text-white ring-inset ring-blue-500 hover:ring-1 active:bg-blue-700 disabled:cursor-wait disabled:opacity-50"
+        >
+          {gettext("publish")}
+        </button>
+        <span
+          aria-hidden="true"
+          class="pointer-events-none absolute top-1/2 left-2 hidden size-5 -translate-y-1/2 animate-spin rounded-full border border-white border-r-transparent peer-disabled:block"
+        ></span>
         <svg
+          aria-hidden="true"
           xmlns="http://www.w3.org/2000/svg"
           fill="none"
           viewBox="0 0 24 24"
           stroke-width="1"
           stroke="currentColor"
-          class="w-5 h-5 ml-2 mt-0.5 opacity-70"
+          class="pointer-events-none absolute top-1/2 left-2 size-5 -translate-y-1/2 text-white opacity-70 peer-disabled:hidden"
         >
           <path
             stroke-linecap="round"
@@ -3729,7 +3753,6 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
             d="M12 19.5v-15m0 0l-6.75 6.75M12 4.5l6.75 6.75"
           />
         </svg>
-        <div class="flex-grow text-center mr-7">publish</div>
       </div>
     </div>
     """

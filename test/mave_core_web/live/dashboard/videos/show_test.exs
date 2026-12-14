@@ -1636,6 +1636,7 @@ defmodule MaveCoreWeb.Live.Dashboard.Videos.ShowTest do
     assert html =~ ~s(class="highlight")
     refute html =~ ~s(<div id="snippet-code" class="flex-grow text-stone-500 overflow-x-auto">\n)
 
+    assert has_element?(view, "button#settings-publish[phx-disable-with='Publishing…']")
     render_click(element(view, "#settings-publish"))
     stop_live_view(view)
 
@@ -3429,7 +3430,10 @@ defmodule MaveCoreWeb.Live.Dashboard.Videos.ShowTest do
 
     assert html =~ ~s(id="#{player_dom_id}")
     assert has_element?(view, ~s(mave-player[embed="#{space.hash}#{video.hash}"]))
-    assert html =~ ~s(poster="12")
+    assert has_element?(view, "#video_container[phx-update=ignore] video")
+    assert has_element?(view, "#thumbnail-player-preview[phx-update=ignore]")
+    refute has_element?(view, "mave-player[poster='12']")
+    refute html =~ "?time=12"
   end
 
   test "/videos/:id refreshes the player when subtitle metadata changes", %{conn: conn} do

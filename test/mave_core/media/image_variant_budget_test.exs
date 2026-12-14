@@ -3,7 +3,10 @@ defmodule MaveCore.Media.ImageVariantBudgetTest do
 
   alias MaveCore.Accounts
   alias MaveCore.Embeds
+  alias MaveCore.Media.ImageVariant
   alias MaveCore.Media.ImageVariantBudget
+  alias MaveCore.Repo
+  alias MaveCore.Spaces.Space
 
   setup do
     original = Application.get_env(:mave_core, :image_variant_budget)
@@ -53,6 +56,27 @@ defmodule MaveCore.Media.ImageVariantBudgetTest do
 
     assert {:ok, :new} = reserve(other_space, other_embed, "first.jpg")
     assert {:error, :limit_reached} = reserve(other_space, other_embed, "second.jpg")
+  end
+
+  test "shared storage hashes reserve variants against the owning space", %{
+    space: space,
+    first_embed: first,
+    second_embed: second,
+    other_space: other_space,
+    other_embed: other
+  } do
+    [space, other_space] =
+      for owner <- [space, other_space] do
+        owner |> Ecto.Changeset.change(hash: Space.shared_trial_hash()) |> Repo.update!()
+      end
+
+    assert {:ok, :new} = reserve(space, first, "first.jpg")
+    assert {:ok, :new} = reserve(space, first, "second.jpg")
+    assert {:ok, :new} = reserve(space, second, "third.jpg")
+    assert {:error, :limit_reached} = reserve(space, second, "fourth.jpg")
+    assert {:ok, :new} = reserve(other_space, other, "first.jpg")
+    assert Repo.get_by!(ImageVariant, embed_id: other.id).space_id == other_space.id
+    assert {:error, :not_found} = ImageVariantBudget.reserve(space.hash, "unknown", "first.jpg")
   end
 
   defp reserve(space, embed, path) do

@@ -1556,6 +1556,26 @@ defmodule MaveCoreWeb.Dashboard.Videos.Show do
     "player-#{video.public_id}-#{:erlang.phash2(signature)}"
   end
 
+  defp dashboard_player_props(video, persisted) do
+    # Draft timestamps are previewed locally. A numeric poster or background
+    # URL would request an image from the server on every change.
+    draft? =
+      video.settings.poster == :timecode and
+        (persisted.poster != :timecode or
+           persisted.poster_time_seconds != video.settings.poster_time_seconds)
+
+    attrs = Map.new(dashboard_player_attributes(video))
+
+    {attrs, shell} =
+      if draft? do
+        {Map.delete(attrs, "poster"), %{video | preview_poster: video.thumbnail}}
+      else
+        {attrs, video}
+      end
+
+    Map.merge(attrs, %{"embed" => video.public_id, "style" => player_shell_style(shell)})
+  end
+
   defp dashboard_player_attributes(video) when is_map(video) do
     attrs =
       video

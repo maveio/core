@@ -2275,6 +2275,27 @@ defmodule MaveCore.EmbedsTest do
              "https://space-#{space.hash}.s3.fr-par.scw.cloud/#{video.hash}/thumbnail_5.jpg"
            ]
 
+    assert is_nil(payload.thumbnail_preview.mp4_src)
+
+    Repo.insert_all("renditions", [
+      %{
+        id: MaveCore.LegacyShortUUID.dump!(Ecto.UUID.generate()),
+        video_id: MaveCore.LegacyShortUUID.dump!(current_video.id),
+        rendition_key: "#{video.hash}/h264_sd.mp4",
+        type: "video",
+        codec: "h264",
+        container: "mp4",
+        size: "sd",
+        progress: 100.0,
+        file_size: 1_000,
+        inserted_at: now,
+        updated_at: now
+      }
+    ])
+
+    assert Embeds.get_video_dashboard_payload(space, video).thumbnail_preview.mp4_src ==
+             "https://space-#{space.hash}.s3.fr-par.scw.cloud/#{video.hash}/h264_sd.mp4"
+
     private_video =
       video
       |> Ecto.Changeset.change(playback_visibility: :private, playback_status: :private)
@@ -2293,7 +2314,9 @@ defmodule MaveCore.EmbedsTest do
 
     assert {:ok, _expires_at} = MaveCore.Playback.authorize(token, private_video)
 
-    for src <- [preview.fallback_src | Enum.map(preview.frame_srcs, & &1.src)] do
+    assert URI.parse(preview.mp4_src).path =~ "/#{video.hash}/h264_sd.mp4"
+
+    for src <- [preview.mp4_src, preview.fallback_src | Enum.map(preview.frame_srcs, & &1.src)] do
       uri = URI.parse(src)
       query = URI.decode_query(uri.query)
       assert query["X-Amz-Signature"]

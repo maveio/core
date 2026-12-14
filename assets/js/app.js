@@ -429,15 +429,72 @@ const ThumbnailPreviewHook = {
 
   destroyed() {
     window.removeEventListener("mouseup", this.handleWindowMouseUp)
+    this.unbindPlayer()
+    this.events?.abort()
+    this.video?.cancelVideoFrameCallback?.(this.frameRequest)
   },
 
   bindElements() {
+    this.bindPlayer()
     this.video = this.el.querySelector("video")
+    this.frame = this.el.querySelector("[data-thumbnail-frame]")
     this.videoContainer = this.el.querySelector("#video_container")
     this.scrubArea = this.el.querySelector("#scrub_area")
     this.hourInput = document.querySelector('input[name="settings[poster_time_hour]"]')
     this.minuteInput = document.querySelector('input[name="settings[poster_time_minute]"]')
     this.secondInput = document.querySelector('input[name="settings[poster_time_second]"]')
+  },
+
+  bindPlayer() {
+    const canvas = document.getElementById("thumbnail-player-preview")
+    const player = canvas?.parentElement.querySelector("mave-player")
+    if (canvas === this.canvas && player === this.player) return
+
+    this.unbindPlayer()
+    this.canvas = canvas
+    this.player = player
+    if (!player) return
+
+    this.playerEvents = new AbortController()
+    const hide = () => {
+      this.dismissedTime = this.readInputSeconds()
+      canvas.hidden = true
+    }
+    for (const event of ["play", "pointerdown", "keydown"]) {
+      player.addEventListener(event, hide, { signal: this.playerEvents.signal })
+    }
+  },
+
+  unbindPlayer() {
+    this.playerEvents?.abort()
+    if (this.canvas) this.canvas.hidden = true
+  },
+
+  drawPreview() {
+    const { video, canvas, player } = this
+    if (video.seeking || video.readyState < 2 || !video.videoWidth || !video.videoHeight) return
+
+    // Keep the last decoded frame visible while the next seek is in flight.
+    if (this.frame) this.paintFrame(this.frame, 320)
+    if (!canvas || !player) return
+    const seconds = this.readInputSeconds()
+    if (seconds !== this.dismissedTime) this.dismissedTime = null
+    if (player.paused === false || seconds === this.dismissedTime || seconds === Number(canvas.dataset.publishedTime)) {
+      canvas.hidden = true
+      return
+    }
+
+    this.paintFrame(canvas, 1280)
+  },
+
+  paintFrame(canvas, maxSize) {
+    // Drawing directly also works for cross-origin video without reading pixels.
+    const video = this.video
+    const scale = Math.min(1, maxSize / Math.max(video.videoWidth, video.videoHeight))
+    canvas.width = Math.round(video.videoWidth * scale)
+    canvas.height = Math.round(video.videoHeight * scale)
+    canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height)
+    canvas.hidden = false
   },
 
   bindEvents() {
@@ -446,10 +503,18 @@ const ThumbnailPreviewHook = {
     }
 
     this.eventsBound = true
+    this.events = new AbortController()
+    const options = { signal: this.events.signal }
+    this.video.addEventListener("loadedmetadata", () => this.syncFromInputs(), options)
+    this.video.addEventListener("loadeddata", () => this.drawPreview(), options)
+    this.video.addEventListener("seeked", () => this.drawPreview(), options)
 
     this.video.addEventListener("error", () => {
-      const preferredSrc = this.el.dataset.previewSrc
-      if (this.currentSource === preferredSrc && this.el.dataset.fallbackSrc !== preferredSrc) {
+      const { mp4Src, previewSrc: preferredSrc, fallbackSrc } = this.el.dataset
+      if (this.currentSource === mp4Src) {
+        this.failedMp4Src = mp4Src
+        this.loadVideoSource()
+      } else if (this.currentSource === preferredSrc && fallbackSrc !== preferredSrc) {
         this.failedPreferredSrc = preferredSrc
         this.loadVideoSource()
       }
@@ -475,13 +540,12 @@ const ThumbnailPreviewHook = {
     window.addEventListener("mouseup", this.handleWindowMouseUp)
 
     ;[this.hourInput, this.minuteInput, this.secondInput].forEach((input) => {
-      if (!input || input.dataset.thumbnailBound === "true") {
+      if (!input) {
         return
       }
 
-      input.dataset.thumbnailBound = "true"
-      input.addEventListener("input", () => this.syncFromInputs())
-      input.addEventListener("change", () => this.syncFromInputs())
+      input.addEventListener("input", () => this.syncFromInputs(), options)
+      input.addEventListener("change", () => this.syncFromInputs(), options)
     })
   },
 
@@ -492,12 +556,13 @@ const ThumbnailPreviewHook = {
 
     const preferredSrc = this.el.dataset.previewSrc || ""
     const fallbackSrc = this.el.dataset.fallbackSrc || ""
-    const nextSrc = this.selectPlayableSource(
+    const mp4Src = this.el.dataset.mp4Src
+    const nextSrc = (mp4Src !== this.failedMp4Src && mp4Src) || this.selectPlayableSource(
       preferredSrc === this.failedPreferredSrc ? "" : preferredSrc,
       fallbackSrc,
     )
 
-    if (!nextSrc || this.currentSource === nextSrc) {
+    if (!nextSrc || this.video.getAttribute("src") === nextSrc) {
       return
     }
 
@@ -505,13 +570,6 @@ const ThumbnailPreviewHook = {
     this.video.preload = "metadata"
     this.video.src = nextSrc
     this.video.load()
-    this.video.addEventListener(
-      "loadedmetadata",
-      () => {
-        this.syncFromInputs()
-      },
-      { once: true },
-    )
   },
 
   selectPlayableSource(preferredSrc, fallbackSrc) {
@@ -534,14 +592,7 @@ const ThumbnailPreviewHook = {
     const seconds = this.readInputSeconds()
 
     if (Number.isNaN(this.video.duration)) {
-      this.video.addEventListener(
-        "loadedmetadata",
-        () => {
-          this.applyCurrentTime(seconds)
-        },
-        { once: true },
-      )
-
+      this.positionHandle(seconds)
       return
     }
 
@@ -565,7 +616,14 @@ const ThumbnailPreviewHook = {
     const duration = Number.isFinite(this.video.duration) ? this.video.duration : 0
     const clamped = duration > 0 ? Math.min(seconds, duration) : seconds
 
-    this.video.currentTime = clamped
+    if (Math.abs(this.video.currentTime - clamped) > 0.001 || this.video.readyState === 1) {
+      // WebKit can fire seeked before the new frame reaches the compositor.
+      this.video.cancelVideoFrameCallback?.(this.frameRequest)
+      this.frameRequest = this.video.requestVideoFrameCallback?.(() => this.drawPreview())
+      this.video.currentTime = clamped
+    } else {
+      this.drawPreview()
+    }
     this.positionHandle(clamped)
   },
 
@@ -600,9 +658,8 @@ const ThumbnailPreviewHook = {
     const duration = this.previewDuration()
     const seconds = ratio * duration
 
-    this.video.currentTime = seconds
-    this.positionHandle(seconds)
     this.writeInputs(seconds)
+    this.applyCurrentTime(seconds)
   },
 
   positionHandle(seconds) {
