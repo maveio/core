@@ -47,7 +47,7 @@ defmodule MaveCore.Flow.Steps.SupportTest do
     :ok
   end
 
-  test "streams storage-backed ffmpeg input when direct storage reads are enabled" do
+  test "streams a private upload through a signed URL for local ffmpeg" do
     assert {:ok, _body} =
              FlowStorageAdapterStub.put(
                "mave-upload",
@@ -70,7 +70,7 @@ defmodule MaveCore.Flow.Steps.SupportTest do
                  "https://example.com/video.mp4"
                )
 
-      assert input_path == "https://storage.example/mave-upload/uploads/demo.mp4"
+      assert input_path == "https://storage.example/mave-upload/uploads/demo.mp4?signature=test"
       refute File.exists?(Path.join(tmp_dir, "input.mp4"))
     end)
   end
@@ -170,6 +170,18 @@ defmodule MaveCore.Flow.Steps.SupportTest do
 
       refute File.exists?(Path.join(tmp_dir, "input.mp4"))
     end)
+  end
+
+  test "signs the replacement upload for the booster when no public URL was recorded" do
+    run_input = %{
+      "source_bucket" => "mave-upload",
+      "source_key" => "uploads/replacement.mp4",
+      "source_region" => "us-east-1",
+      "version" => 2
+    }
+
+    assert {:ok, "https://storage.example/mave-upload/uploads/replacement.mp4?signature=test"} =
+             Support.encoding_booster_input_url(run_input, nil, %{}, prefer_source_storage: true)
   end
 
   test "can prefer the upload bucket URL for the encoding booster" do
