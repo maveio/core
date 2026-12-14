@@ -753,21 +753,21 @@ defmodule MaveCore.Embeds do
   @spec update_settings(Embed.t(), map() | Changeset.t()) ::
           {:ok, Embed.t()} | {:error, Changeset.t()}
   def update_settings(%Embed{} = embed, attrs_or_changeset) do
-    changeset = normalize_settings_changeset(embed, attrs_or_changeset)
-
-    Repo.transaction(fn ->
-      case persist_settings(changeset) do
-        {:ok, settings} ->
-          {:ok, attach_settings(embed, settings)}
-
-        {:error, %Changeset{} = changeset} ->
-          Repo.rollback({:changeset, changeset})
-      end
-    end)
-    |> unwrap_repo_result()
+    save_settings(embed, attrs_or_changeset, fn updated -> {:ok, updated} end)
   end
 
-  @spec publish_settings(Embed.t(), map() | Changeset.t()) :: {:ok, Embed.t()} | {:error, term()}
+  defp save_settings(embed, attrs_or_changeset, after_save) do
+    changeset = normalize_settings_changeset(embed, attrs_or_changeset)
+
+    Repo.transact(fn ->
+      with {:ok, settings} <- persist_settings(changeset) do
+        after_save.(attach_settings(embed, settings))
+      end
+    end)
+  end
+
+  @spec publish_settings(Embed.t(), map() | Changeset.t()) ::
+          {:ok, Embed.t()} | {:queued, Embed.t()} | {:error, term()}
   def publish_settings(%Embed{} = embed, attrs_or_changeset) do
     :global.trans({{:publish_settings, embed.id}, self()}, fn ->
       do_publish_settings(embed, attrs_or_changeset)
@@ -775,8 +775,17 @@ defmodule MaveCore.Embeds do
   end
 
   defp do_publish_settings(embed, attrs_or_changeset) do
-    with {:ok, embed} <- update_settings(embed, attrs_or_changeset),
-         :ok <- MaveCore.Assets.publish_selected_thumbnail(embed),
+    # Commit the selection and its job together. The worker publishes the
+    # manifest only after the new thumbnail is available.
+    case save_settings(embed, attrs_or_changeset, &MaveCore.Assets.prepare_thumbnail/1) do
+      {:ok, {:queued, updated}} -> {:queued, updated}
+      {:ok, {:inline, updated}} -> publish_saved_settings(updated)
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp publish_saved_settings(embed) do
+    with :ok <- MaveCore.Assets.publish_selected_thumbnail(embed),
          {:ok, _manifest} <- ManifestPublisher.publish(embed) do
       {:ok, preload_embed(embed)}
       |> maybe_broadcast_embed_updated(%{"action" => "settings_published"})

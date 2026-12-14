@@ -12,6 +12,7 @@ defmodule MaveCore.Workers.ImageProcessor do
     ImageVariantBudget,
     Manifest,
     Playlist,
+    RenditionSizing,
     Storage
   }
 
@@ -42,6 +43,21 @@ defmodule MaveCore.Workers.ImageProcessor do
   Supports formats: jpg, jpeg, webp, avif (via opts[:format])
   """
   def process(space_hash, embed_hash, time, opts \\ []) do
+    process_image(space_hash, embed_hash, time, Keyword.put(opts, :purpose, :public_api))
+  end
+
+  @doc "Renders a versioned frame for a saved thumbnail selection."
+  def process_thumbnail(space_hash, embed_hash, time, format, version)
+      when format in ["jpg", "webp", "avif"] and is_integer(version) and version >= 0 do
+    process_image(space_hash, embed_hash, time,
+      purpose: :published_thumbnail,
+      format: format,
+      long_edge: 1280,
+      source_version: version
+    )
+  end
+
+  defp process_image(space_hash, embed_hash, time, opts) do
     region = MaveCore.Spaces.get_region(space_hash)
     storage = storage_module()
     bucket = storage.bucket_for_space(space_hash, region)
@@ -108,6 +124,7 @@ defmodule MaveCore.Workers.ImageProcessor do
            ) do
       request
       |> Map.merge(%{
+        purpose: opts[:purpose],
         storage: storage,
         bucket: bucket,
         space_hash: space_hash,
@@ -126,7 +143,9 @@ defmodule MaveCore.Workers.ImageProcessor do
   end
 
   defp build_output_path(embed_hash, manifest, time, opts) do
-    suffix = build_dimension_suffix(opts)
+    suffix =
+      if opts[:long_edge], do: "_edge#{opts[:long_edge]}", else: build_dimension_suffix(opts)
+
     format = opts[:format] || "jpg"
     ext = get_format_config(format).ext
     filename = "#{embed_hash}_#{time}#{suffix}.#{ext}"
@@ -154,8 +173,12 @@ defmodule MaveCore.Workers.ImageProcessor do
     Map.get(@format_config, format, @format_config["jpg"])
   end
 
+  defp frame_time(time, opts) do
+    Float.round(time * 1.0, if(opts[:long_edge], do: 2, else: 1))
+  end
+
   defp prepare_request(storage, bucket, embed_hash, manifest, time, opts, region) do
-    canonical_time = Float.round(time * 1.0, 1)
+    canonical_time = frame_time(time, opts)
     requested_opts = canonicalize_requested_dimensions(opts)
 
     with {:ok, asset_base, root_content} <-
@@ -179,7 +202,7 @@ defmodule MaveCore.Workers.ImageProcessor do
 
       {:ok,
        %{
-         time: Float.round(effective_time, 1),
+         time: frame_time(effective_time, opts),
          opts: canonical_opts,
          source_available: true,
          source_asset_base: asset_base,
@@ -190,11 +213,11 @@ defmodule MaveCore.Workers.ImageProcessor do
   end
 
   defp prepare_request_for_cache(storage, bucket, embed_hash, manifest, time, opts, region) do
-    canonical_time = Float.round(time * 1.0, 1)
+    canonical_time = frame_time(time, opts)
 
     case prepare_request(storage, bucket, embed_hash, manifest, time, opts, region) do
       {:error, :not_found} when canonical_time == 0.0 ->
-        if is_nil(opts[:width]) and is_nil(opts[:height]) do
+        if default_thumbnail_request?(canonical_time, opts) do
           {:ok, %{time: 0.0, opts: opts, source_available: false}}
         else
           {:error, :not_found}
@@ -354,7 +377,8 @@ defmodule MaveCore.Workers.ImageProcessor do
   end
 
   defp default_thumbnail_request?(time, opts) do
-    time in [0, 0.0] and is_nil(opts[:width]) and is_nil(opts[:height])
+    time in [0, 0.0] and is_nil(opts[:width]) and is_nil(opts[:height]) and
+      is_nil(opts[:long_edge])
   end
 
   defp seed_cached_image_from_thumbnail(ctx, thumbnail_path, image_data) do
@@ -509,6 +533,11 @@ defmodule MaveCore.Workers.ImageProcessor do
         {:error, reason}
     end
   end
+
+  # Published thumbnails share cache and in-flight coordination with image
+  # requests, but do not consume public generation or variant quotas.
+  defp generate_via_flame_from_context(%{purpose: :published_thumbnail} = ctx),
+    do: generate_via_flame(ctx)
 
   defp generate_via_flame_from_context(ctx) do
     case image_generation_budget_module().reserve(ctx.space_hash, ctx.embed_hash) do
@@ -729,6 +758,13 @@ defmodule MaveCore.Workers.ImageProcessor do
   end
 
   defp scale_filter_args(opts) do
+    case opts[:long_edge] do
+      nil -> dimension_filter_args(opts)
+      edge -> ["-vf", RenditionSizing.long_edge_scale_filter(edge)]
+    end
+  end
+
+  defp dimension_filter_args(opts) do
     case {opts[:width], opts[:height]} do
       {w, h} when is_integer(w) and is_integer(h) -> ["-vf", "scale=#{w}:#{h}"]
       {w, _} when is_integer(w) -> ["-vf", "scale=#{w}:-1"]

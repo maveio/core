@@ -447,8 +447,7 @@ defmodule MaveCore.Embeds.SettingsSerializer do
       uploaded_poster?(settings) ->
         "custom"
 
-      settings.poster == :timecode and is_number(settings.poster_time_seconds) and
-          settings.poster_time_seconds > 1 ->
+      timecode_poster?(settings) ->
         settings.poster_time_seconds
 
       true ->

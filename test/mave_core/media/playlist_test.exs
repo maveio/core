@@ -76,6 +76,26 @@ defmodule MaveCore.Media.PlaylistTest do
       assert resolution2 == {842, 480}
     end
 
+    test "chooses the smallest adequate long edge for landscape and portrait thumbnails" do
+      for {small, hd, large} <- [
+            {"640x360", "1280x720", "3840x2160"},
+            {"360x640", "720x1280", "2160x3840"}
+          ] do
+        playlist = """
+        #EXTM3U
+        #EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=#{large}
+        large.m3u8
+        #EXT-X-STREAM-INF:BANDWIDTH=500000,RESOLUTION=#{small}
+        small.m3u8
+        #EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=#{hd}
+        hd.m3u8
+        """
+
+        assert {:ok, "hd.m3u8", _} = Playlist.select_variant(playlist, long_edge: 1280)
+        assert {:ok, "large.m3u8", _} = Playlist.select_variant(playlist, long_edge: 4096)
+      end
+    end
+
     test "returns error if no variant found" do
       assert Playlist.select_variant("invalid") == {:error, :no_variant_found}
     end

@@ -925,6 +925,32 @@ defmodule MaveCore.Assets do
     end
   end
 
+  @doc false
+  def prepare_thumbnail(%Embed{} = embed) do
+    with {:timecode, seconds} <- selected_thumbnail_action(embed),
+         %{start_flame_pool: false} <- MaveCore.Application.runtime_child_policy(),
+         :ok <- enqueue_timecode_thumbnail(embed, seconds) do
+      {:ok, {:queued, embed}}
+    else
+      {:error, _reason} = error -> error
+      _ -> {:ok, {:inline, embed}}
+    end
+  end
+
+  defp enqueue_timecode_thumbnail(
+         %Embed{asset: %{current_video: %Video{} = video}} = embed,
+         seconds
+       ) do
+    with {:ok, _job} <-
+           %{embed_id: embed.id, video_id: video.id, seconds: seconds}
+           |> TimecodeThumbnailWorker.new()
+           |> Oban.insert() do
+      :ok
+    end
+  end
+
+  defp enqueue_timecode_thumbnail(_embed, _seconds), do: {:error, :missing_current_video}
+
   def publish_selected_thumbnail(%Embed{} = embed) do
     embed = Repo.preload(embed, [:space, :settings, asset: [:current_video]])
 
@@ -942,12 +968,7 @@ defmodule MaveCore.Assets do
       {:error, reason}
       when reason in [:not_found, :no_variant_found, :out_of_range] and
              video.status in ["uploading", "preparing", "playable"] ->
-        with {:ok, _job} <-
-               %{embed_id: embed.id, video_id: video.id, seconds: seconds}
-               |> TimecodeThumbnailWorker.new()
-               |> Oban.insert() do
-          :ok
-        end
+        enqueue_timecode_thumbnail(embed, seconds)
 
       result ->
         result
@@ -955,23 +976,38 @@ defmodule MaveCore.Assets do
   end
 
   def finish_timecode_thumbnail(embed_id, video_id, seconds) do
-    :global.trans({{:publish_settings, embed_id}, self()}, fn ->
-      with %Embed{deleted_at: nil} = embed <- Repo.get(Embed, embed_id),
-           embed = Repo.preload(embed, [:settings, :space, asset: :current_video]),
-           %Video{id: ^video_id} <- embed.asset && embed.asset.current_video,
-           {:timecode, ^seconds} <- selected_thumbnail_action(embed),
-           :ok <- publish_timecode_thumbnail(embed, seconds),
-           {:ok, _manifest} <- ManifestPublisher.publish(embed) do
-        Events.broadcast_updated(embed.space_id, embed.id, %{
-          "action" => "settings_published"
-        })
+    # Rendering can take longer than a second selection. Only serialize the
+    # final writes and recheck the selected frame before replacing any files.
+    with %Embed{} = embed <- current_selection(embed_id, video_id, seconds),
+         {:ok, frames} <- render_timecode_frames(embed, seconds) do
+      :global.trans({{:publish_settings, embed_id}, self()}, fn ->
+        publish_rendered_thumbnail(current_selection(embed_id, video_id, seconds), frames)
+      end)
+    else
+      nil -> :ok
+      {:error, _reason} = error -> error
+    end
+  end
 
-        :ok
-      else
-        {:error, _reason} = error -> error
-        _obsolete -> :ok
-      end
-    end)
+  defp current_selection(embed_id, video_id, seconds) do
+    with %Embed{deleted_at: nil} = embed <- Repo.get(Embed, embed_id),
+         embed = Repo.preload(embed, [:settings, :space, asset: :current_video]),
+         %Video{id: ^video_id} <- embed.asset && embed.asset.current_video,
+         {:timecode, ^seconds} <- selected_thumbnail_action(embed) do
+      embed
+    else
+      _obsolete -> nil
+    end
+  end
+
+  defp publish_rendered_thumbnail(nil, _frames), do: :ok
+
+  defp publish_rendered_thumbnail(%Embed{} = embed, frames) do
+    with :ok <- store_timecode_frames(embed, frames),
+         {:ok, _manifest} <- ManifestPublisher.publish(embed) do
+      Events.broadcast_updated(embed.space_id, embed.id, %{"action" => "settings_published"})
+      :ok
+    end
   end
 
   def ingest_uploaded_audio_track(%Embed{} = embed, attrs, source_bucket, source_key)
@@ -1366,46 +1402,68 @@ defmodule MaveCore.Assets do
     end
   end
 
-  defp publish_timecode_thumbnail(%Embed{} = embed, seconds) do
+  defp publish_timecode_thumbnail(embed, seconds) do
+    with {:ok, frames} <- render_timecode_frames(embed, seconds) do
+      store_timecode_frames(embed, frames)
+    end
+  end
+
+  defp render_timecode_frames(embed, seconds) do
+    version = Embeds.current_video_version(embed)
+
+    collect_thumbnail_formats(fn container ->
+      with {:ok, _key, body} <-
+             thumbnail_image_processor().process_thumbnail(
+               embed.space.hash,
+               embed.hash,
+               seconds,
+               container,
+               version
+             ) do
+        {:ok, {container, body}}
+      end
+    end)
+  end
+
+  defp store_timecode_frames(embed, frames) do
     with %Video{} = video <- embed.asset && embed.asset.current_video,
          {:ok, region} <- require_binary(embed.space.region || "default", :region),
-         {:ok, renditions} <- render_timecode_thumbnail_renditions(embed, seconds, region),
-         :ok <- replace_custom_thumbnail_renditions(video, renditions),
-         :ok <- purge_custom_thumbnail_cache(embed, renditions) do
-      :ok
+         {:ok, renditions} <- upload_timecode_frames(embed, frames, region),
+         :ok <- replace_custom_thumbnail_renditions(video, renditions) do
+      purge_custom_thumbnail_cache(embed, renditions)
     else
       nil -> {:error, :missing_current_video}
       {:error, _reason} = error -> error
     end
   end
 
-  defp render_timecode_thumbnail_renditions(%Embed{} = embed, seconds, region) do
-    @custom_thumbnail_containers
-    |> Enum.reduce_while({:ok, []}, fn container, {:ok, renditions} ->
-      case render_timecode_thumbnail_rendition(embed, seconds, region, container) do
-        {:ok, rendition} ->
-          {:cont, {:ok, [rendition | renditions]}}
+  defp upload_timecode_frames(embed, frames, region) do
+    bodies = Map.new(frames)
 
-        {:error, reason} when container == @custom_thumbnail_required_container ->
-          {:halt, {:error, reason}}
+    collect_thumbnail_formats(fn container ->
+      case Map.fetch(bodies, container) do
+        {:ok, body} -> put_timecode_thumbnail_rendition(embed, body, region, container)
+        :error -> {:error, :missing_frame}
+      end
+    end)
+  end
 
-        {:error, _reason} ->
-          {:cont, {:ok, renditions}}
+  defp collect_thumbnail_formats(process) do
+    Enum.reduce_while(@custom_thumbnail_containers, {:ok, []}, fn container, {:ok, results} ->
+      case process.(container) do
+        {:ok, result} ->
+          {:cont, {:ok, [result | results]}}
+
+        {:error, _} = error when container == @custom_thumbnail_required_container ->
+          {:halt, error}
+
+        {:error, _} ->
+          {:cont, {:ok, results}}
       end
     end)
     |> case do
-      {:ok, renditions} -> {:ok, Enum.reverse(renditions)}
-      {:error, reason} -> {:error, reason}
-    end
-  end
-
-  defp render_timecode_thumbnail_rendition(%Embed{} = embed, seconds, region, container) do
-    with {:ok, _cache_key, body} <-
-           thumbnail_image_processor().process(embed.space.hash, embed.hash, seconds,
-             format: container,
-             source_version: Embeds.current_video_version(embed)
-           ) do
-      put_timecode_thumbnail_rendition(embed, body, region, container)
+      {:ok, results} -> {:ok, Enum.reverse(results)}
+      error -> error
     end
   end
 

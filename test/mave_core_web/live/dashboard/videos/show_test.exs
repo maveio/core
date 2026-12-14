@@ -3436,6 +3436,43 @@ defmodule MaveCoreWeb.Live.Dashboard.Videos.ShowTest do
     refute html =~ "?time=12"
   end
 
+  test "publishing a timestamp without a local pool acknowledges the queued thumbnail", %{
+    conn: conn
+  } do
+    {conn, space} = authenticated_conn(conn)
+    video = video_embed_fixture(space, %{name: "Worker preview"})
+
+    {:ok, video} =
+      MaveCore.Embeds.update_settings(video, %{poster: :timecode, poster_time_second: 0})
+
+    previous = System.get_env("MAVE_FLAME_ENABLED")
+    on_exit(fn -> restore_system_env("MAVE_FLAME_ENABLED", previous) end)
+    System.put_env("MAVE_FLAME_ENABLED", "false")
+
+    Oban.Testing.with_testing_mode(:manual, fn ->
+      {:ok, view, _} = live(conn, "/videos/#{video.id}")
+
+      :sys.replace_state(view.pid, fn state ->
+        Process.put(:oban_testing, :manual)
+        state
+      end)
+
+      render_change(element(view, "#settings-poster-time-form"), %{
+        "settings" => %{"poster_time_second" => "0.25"}
+      })
+
+      render_click(element(view, "#settings-publish"))
+      assert render(view) =~ "Settings saved. Generating thumbnail"
+      assert has_element?(view, ".hidden > div > #settings-publish")
+
+      assert Repo.one!(
+               from j in Oban.Job, where: j.worker == "MaveCore.Workers.TimecodeThumbnailWorker"
+             ).args["seconds"] == 0.25
+
+      stop_live_view(view)
+    end)
+  end
+
   test "/videos/:id refreshes the player when subtitle metadata changes", %{conn: conn} do
     {conn, space} = authenticated_conn(conn)
     video = video_embed_fixture(space, %{name: "Refresh Subtitle Player"})

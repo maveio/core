@@ -301,8 +301,9 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
 
   def handle_event("publish", _params, socket) do
     case Embeds.publish_settings(socket.assigns.embed, socket.assigns.settings) do
-      {:ok, embed} ->
-        notify_parent({:settings_published, embed})
+      {status, embed} when status in [:ok, :queued] ->
+        event = if status == :queued, do: :settings_queued, else: :settings_published
+        notify_parent({event, embed})
 
         {:noreply,
          socket

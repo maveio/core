@@ -69,12 +69,11 @@ defmodule MaveCore.Media.Playlist do
 
   @doc """
   Selects the best variant from a root playlist content based on options.
-  Options can include `width` (integer) to find the closest resolution.
+  Use `width` for the closest width or `long_edge` for the smallest variant
+  large enough for a thumbnail in either orientation.
   Returns `{:ok, uri, resolution}` where resolution is `{width, height}` or `nil`.
   """
   def select_variant(root_content, opts \\ []) do
-    target_width = opts[:width]
-
     variants =
       root_content
       |> String.split("\n")
@@ -82,10 +81,10 @@ defmodule MaveCore.Media.Playlist do
       |> Enum.flat_map(&variant_entry/1)
 
     selected =
-      if target_width do
-        select_variant_by_width(variants, target_width)
-      else
-        select_highest_bandwidth_variant(variants)
+      cond do
+        opts[:long_edge] -> select_variant_by_edge(variants, opts[:long_edge])
+        opts[:width] -> select_variant_by_width(variants, opts[:width])
+        true -> select_highest_bandwidth_variant(variants)
       end
 
     case selected do
@@ -106,6 +105,21 @@ defmodule MaveCore.Media.Playlist do
     else
       []
     end
+  end
+
+  defp select_variant_by_edge(variants, target) do
+    Enum.min_by(
+      variants,
+      fn
+        %{resolution: {width, height}} ->
+          edge = max(width, height)
+          {edge < target, abs(edge - target)}
+
+        _ ->
+          {true, target}
+      end,
+      fn -> nil end
+    )
   end
 
   defp select_variant_by_width(variants, target_width) do
@@ -129,6 +143,7 @@ defmodule MaveCore.Media.Playlist do
 
   def clamp_opts(opts, {max_w, max_h}) do
     opts
+    |> Keyword.update(:long_edge, nil, &min(&1, max(max_w, max_h)))
     |> Keyword.update(:width, nil, fn
       nil -> nil
       w -> min(w, max_w)

@@ -35,6 +35,130 @@ defmodule MaveCore.Workers.ImageProcessorTest do
     on_exit(fn -> restore_env(:image_variant_budget_module, original) end)
   end
 
+  defmodule ExhaustedVariantBudget do
+    def reserve(_, _, _), do: {:error, :limit_reached}
+  end
+
+  defmodule LocalFrameCaller do
+    def call(_pool, fun), do: fun.()
+  end
+
+  @tag :tmp_dir
+  test "timestamp thumbnails respect the long edge and retain small sources", %{tmp_dir: dir} do
+    for {key, value} <- [
+          storage_module: FlowStorageAdapterStub,
+          image_flame_caller: LocalFrameCaller,
+          image_generation_budget: [per_minute: 0, per_day: 0],
+          image_variant_budget_module: ExhaustedVariantBudget,
+          image_generation_coordinator_module: ClaimingImageGenerationCoordinator
+        ] do
+      original = Application.get_env(:mave_core, key)
+      Application.put_env(:mave_core, key, value)
+      on_exit(fn -> restore_env(key, original) end)
+    end
+
+    FlowStorageAdapterStub.reset!()
+    on_exit(fn -> FlowStorageAdapterStub.reset!() end)
+    region = MaveCore.Spaces.get_region("fast1")
+    bucket = FlowStorageAdapterStub.bucket_for_space("fast1", region)
+
+    for {size, expected} <- [
+          {"1920x1080", "1280x720"},
+          {"1080x1920", "720x1280"},
+          {"640x360", "640x360"}
+        ] do
+      id = "test#{size}"
+      path = Path.join(dir, "sample.mp4")
+
+      assert {_, 0} =
+               System.cmd(
+                 "ffmpeg",
+                 ~w(-v error -f lavfi -i testsrc2=size=#{size}:rate=5:duration=1 -c:v libx264 -y) ++
+                   [path]
+               )
+
+      FlowStorageAdapterStub.put(
+        bucket,
+        "#{id}/manifest.json",
+        Jason.encode!(%{video: %{version: 1}}),
+        "application/json",
+        region
+      )
+
+      put_test_playlists(bucket, id, region, size)
+
+      FlowStorageAdapterStub.put(
+        bucket,
+        "#{id}/v1/720p/segment0.m4s",
+        File.read!(path),
+        "video/mp4",
+        region
+      )
+
+      assert {:error, {:rate_limited, _}} =
+               ImageProcessor.process("fast1", id, 0.25, purpose: :published_thumbnail)
+
+      assert {:ok, key, data} =
+               ImageProcessor.process_thumbnail("fast1", id, 0.25, "jpg", 1)
+
+      assert key =~ "_0.25_edge"
+      output = Path.join(dir, "thumbnail.jpg")
+      File.write!(output, data)
+
+      assert {dims, 0} =
+               System.cmd(
+                 "ffprobe",
+                 ~w(-v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x) ++
+                   [output]
+               )
+
+      assert String.trim(dims) == expected
+    end
+  end
+
+  test "public image variants remain limited when publishing bypasses public quotas" do
+    for {key, value} <- [
+          storage_module: FlowStorageAdapterStub,
+          image_variant_budget_module: ExhaustedVariantBudget,
+          image_generation_coordinator_module: ClaimingImageGenerationCoordinator,
+          image_flame_caller: TimeoutFlameCaller
+        ] do
+      original = Application.get_env(:mave_core, key)
+      Application.put_env(:mave_core, key, value)
+      on_exit(fn -> restore_env(key, original) end)
+    end
+
+    FlowStorageAdapterStub.reset!()
+    on_exit(fn -> FlowStorageAdapterStub.reset!() end)
+    region = MaveCore.Spaces.get_region("fast1")
+    bucket = FlowStorageAdapterStub.bucket_for_space("fast1", region)
+    id = "quotaTest1"
+
+    FlowStorageAdapterStub.put(
+      bucket,
+      "#{id}/manifest.json",
+      Jason.encode!(%{video: %{version: 1}}),
+      "application/json",
+      region
+    )
+
+    put_test_playlists(bucket, id, region)
+    assert {:error, :variant_limit_reached} = ImageProcessor.process("fast1", id, 0.25)
+    refute_received {:image_flame_pool, _}
+
+    assert {:error, :generation_in_progress} =
+             ImageProcessor.process_thumbnail("fast1", id, 0.25, "webp", 1)
+
+    assert_received {:image_flame_pool, _}
+  end
+
+  test "bounded thumbnails cannot reuse full-resolution cached images" do
+    manifest = %Manifest{video: %{version: 1}}
+    bounded = ImageProcessor.cache_output_path("example", manifest, 2.0, long_edge: 1280)
+    refute bounded == ImageProcessor.cache_output_path("example", manifest, 2.0)
+    refute bounded == ImageProcessor.cache_output_path("example", manifest, 2.0, width: 1280)
+  end
+
   test "cache_output_path uses the current manifest version" do
     assert ImageProcessor.cache_output_path("abc123", %Manifest{video: %{version: 0}}, 4.0,
              width: 50
@@ -285,12 +409,12 @@ defmodule MaveCore.Workers.ImageProcessorTest do
   defp restore_env(key, nil), do: Application.delete_env(:mave_core, key)
   defp restore_env(key, value), do: Application.put_env(:mave_core, key, value)
 
-  defp put_test_playlists(bucket, embed_hash, region) do
+  defp put_test_playlists(bucket, embed_hash, region, size \\ "1280x720") do
     assert {:ok, _} =
              FlowStorageAdapterStub.put(
                bucket,
                "#{embed_hash}/v1/playlist.m3u8",
-               "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=1280x720\n720p/playlist.m3u8\n",
+               "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=#{size}\n720p/playlist.m3u8\n",
                "application/vnd.apple.mpegurl",
                region
              )
