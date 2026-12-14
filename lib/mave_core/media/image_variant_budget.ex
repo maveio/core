@@ -27,10 +27,8 @@ defmodule MaveCore.Media.ImageVariantBudget do
     Repo.transaction(fn ->
       lock_installation_budget()
 
-      with %Space{} = space <- lock_space(space_hash),
-           %Embed{} = embed <- active_embed(space.id, embed_hash) do
-        reserve_path(space.id, embed.id, output_path)
-      else
+      case lock_owner(space_hash, embed_hash) do
+        {space_id, embed_id} -> reserve_path(space_id, embed_id, output_path)
         nil -> Repo.rollback(:not_found)
       end
     end)
@@ -44,18 +42,14 @@ defmodule MaveCore.Media.ImageVariantBudget do
     :exit, reason -> {:error, {:unavailable, reason}}
   end
 
-  defp lock_space(space_hash) do
+  defp lock_owner(space_hash, embed_hash) do
     from(space in Space,
+      join: embed in Embed,
+      on: embed.space_id == space.id,
       where: space.hash == ^space_hash and is_nil(space.deleted_at),
-      lock: "FOR UPDATE"
-    )
-    |> Repo.one()
-  end
-
-  defp active_embed(space_id, embed_hash) do
-    from(embed in Embed,
-      where:
-        embed.space_id == ^space_id and embed.hash == ^embed_hash and is_nil(embed.deleted_at)
+      where: embed.hash == ^embed_hash and is_nil(embed.deleted_at),
+      select: {space.id, embed.id},
+      lock: fragment("FOR UPDATE OF ?", space)
     )
     |> Repo.one()
   end

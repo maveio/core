@@ -276,14 +276,14 @@
               <%= if @video_ready do %>
                 <.dynamic_tag
                   tag_name={dashboard_player_tag(@video)}
-                  {Map.new(dashboard_player_attributes(@video)) |> Map.merge(%{"embed" => @video.public_id, "style" => player_shell_style(@video)})}
+                  {dashboard_player_props(@video, @persisted_settings)}
                 />
               <% else %>
                 <%= if @video_processing do %>
                   <%= if @video.processing_player_ready do %>
                     <.dynamic_tag
                       tag_name={dashboard_player_tag(@video)}
-                      {Map.new(dashboard_player_attributes(@video)) |> Map.merge(%{"embed" => @video.public_id, "style" => player_shell_style(@video)})}
+                      {dashboard_player_props(@video, @persisted_settings)}
                     />
                   <% else %>
                     <.video_processing_panel audio_only={
@@ -295,6 +295,21 @@
                 <% end %>
               <% end %>
             <% end %>
+            <canvas
+              :if={
+                !@replace_mode and
+                  (@video_ready or (@video_processing and @video.processing_player_ready)) and
+                  @video.thumbnail_preview
+              }
+              id="thumbnail-player-preview"
+              phx-update="ignore"
+              data-published-time={
+                @persisted_settings.poster == :timecode && @persisted_settings.poster_time_seconds
+              }
+              class="pointer-events-none absolute inset-0 h-full w-full object-contain bg-black"
+              aria-hidden="true"
+              hidden
+            ></canvas>
           </:player>
         </.video_embed_panel>
 

@@ -25,7 +25,7 @@ defmodule MaveCoreWeb.DashboardComponents.VideoDetail do
       <div
         id={@player_dom_id}
         class={[
-          "w-full bg-stone-900 flex items-center justify-center",
+          "relative w-full bg-stone-900 flex items-center justify-center",
           !@audio_only && "min-h-[22rem]"
         ]}
       >

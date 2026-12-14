@@ -1690,11 +1690,12 @@ defmodule MaveCore.Embeds do
     duration = max(video.duration || 0.0, 0.0)
     original_src = original_preview_src(space, embed, version)
     flow_run = if flow_run_version(flow_run) == version, do: flow_run
-    hls_src = hls_preview_src(video, space, embed, flow_run)
+    {mp4_src, hls_src} = preview_video_sources(video, space, embed, flow_run)
     fallback_src = processing_mp4_preview_src(space, embed, flow_run, version) || original_src
 
     %{
       duration: duration,
+      mp4_src: mp4_src,
       preferred_src: hls_src || fallback_src,
       fallback_src: fallback_src,
       frame_srcs: preview_frame_srcs(space, embed, duration, version)
@@ -1739,35 +1740,26 @@ defmodule MaveCore.Embeds do
     preview_storage_url(space, embed, bucket, key)
   end
 
-  defp hls_preview_src(
-         %Video{id: video_id},
-         %Space{} = space,
-         %Embed{} = embed,
-         flow_run
-       ) do
+  defp preview_video_sources(%Video{id: video_id}, space, embed, flow_run) do
     bucket = Storage.bucket_for_space(space.hash, space.region)
 
-    stable_key =
+    sources =
       from(r in "renditions",
         where: r.video_id == type(^video_id, MaveCore.Ecto.LegacyShortUUID),
-        where: r.type == "video",
-        where: r.container == "hls",
-        where: r.size == "sd",
-        where: r.progress >= 100,
+        where: r.type == "video" and r.size == "sd" and r.progress >= 100,
+        where: r.container == "hls" or (r.container == "mp4" and r.codec == "h264"),
+        where: r.rendition_key != "",
+        distinct: r.container,
         order_by: [desc: r.inserted_at],
-        limit: 1,
-        select: r.rendition_key
+        select: {r.container, r.rendition_key}
       )
-      |> Repo.one()
+      |> Repo.all()
+      |> Map.new(fn {container, key} ->
+        {container, preview_storage_url(space, embed, bucket, key)}
+      end)
 
-    if is_binary(stable_key) and stable_key != "" do
-      preview_storage_url(space, embed, bucket, stable_key)
-    else
-      processing_hls_preview_src(space, embed, flow_run)
-    end
+    {sources["mp4"], sources["hls"] || processing_hls_preview_src(space, embed, flow_run)}
   end
-
-  defp hls_preview_src(_video, _space, _embed, _flow_run), do: nil
 
   defp processing_hls_preview_src(%Space{} = space, %Embed{} = embed, %Run{status: status} = run)
        when status in ["queued", "running"] do
