@@ -286,6 +286,16 @@ defmodule MaveCoreWeb.Dashboard.Videos.Show do
     {:noreply, load_resource(socket, folder.id, socket.assigns.current_tab, socket.assigns.page)}
   end
 
+  def handle_info(
+        {VideoSettingsComponent, {:settings_queued, %Embed{} = embed}},
+        socket
+      ) do
+    {:noreply,
+     socket
+     |> assign_video_by_state(embed, update_mode: :event)
+     |> put_flash(:info, gettext("Settings saved. Generating thumbnail…"))}
+  end
+
   def handle_info({VideoSettingsComponent, {:settings_published, %Embed{} = embed}}, socket) do
     {:noreply,
      socket
@@ -1552,7 +1562,10 @@ defmodule MaveCoreWeb.Dashboard.Videos.Show do
     tracks =
       Enum.map([:audio_tracks, :audio_descriptions, :subtitles], &media_signature(video, &1))
 
-    signature = {dashboard_player_tag(video), dashboard_player_attributes_string(video), tracks}
+    signature =
+      {dashboard_player_tag(video), dashboard_player_attributes_string(video), tracks,
+       poster_signature(video)}
+
     "player-#{video.public_id}-#{:erlang.phash2(signature)}"
   end
 

@@ -13,8 +13,9 @@ defmodule MaveCore.EmbedsTest do
   alias MaveCore.Workers.TimecodeThumbnailWorker
 
   defmodule TimecodeThumbnailImageProcessor do
-    def process(_space_hash, _embed_hash, seconds, opts) do
-      format = Keyword.fetch!(opts, :format)
+    def process_thumbnail(_space_hash, _embed_hash, seconds, format, version) do
+      send(self(), {:render_thumbnail, seconds, format, version})
+      if callback = Process.delete(:during_thumbnail_render), do: callback.()
 
       if Process.get(:thumbnail_source_missing),
         do: {:error, :not_found},
@@ -603,6 +604,84 @@ defmodule MaveCore.EmbedsTest do
     assert updated_embed.asset.current_video.status == "uploading"
     refute updated_embed.asset.current_video.id == original_video_id
     assert Embeds.current_video_version(updated_embed) == 1
+  end
+
+  test "a dashboard without an image pool delegates ready videos and publishes only the latest frame" do
+    space = space_fixture()
+    embed = video_embed_fixture(space, %{name: "Queued preview"})
+    bucket = "space-#{space.hash}"
+    original_role = System.get_env("MAVE_RUNTIME_ROLE")
+    original_flame = System.get_env("MAVE_FLAME_ENABLED")
+    original_storage = Application.get_env(:mave_core, :flow_storage_adapter)
+    original_processor = Application.get_env(:mave_core, :thumbnail_image_processor)
+
+    on_exit(fn ->
+      restore_system_env("MAVE_RUNTIME_ROLE", original_role)
+      restore_system_env("MAVE_FLAME_ENABLED", original_flame)
+      restore_env(:flow_storage_adapter, original_storage)
+      restore_env(:thumbnail_image_processor, original_processor)
+      FlowStorageAdapterStub.reset!()
+    end)
+
+    System.put_env("MAVE_RUNTIME_ROLE", "dashboard")
+    System.put_env("MAVE_FLAME_ENABLED", "false")
+    Application.put_env(:mave_core, :flow_storage_adapter, FlowStorageAdapterStub)
+    Application.put_env(:mave_core, :thumbnail_image_processor, TimecodeThumbnailImageProcessor)
+    FlowStorageAdapterStub.reset!()
+
+    Oban.Testing.with_testing_mode(:manual, fn ->
+      assert {:queued, saved} =
+               Embeds.publish_settings(embed, %{poster: :timecode, poster_time_second: 2.5})
+
+      assert {:queued, updated} = Embeds.publish_settings(saved, %{poster_time_second: 0.25})
+      assert updated.settings.poster_time_seconds == 0.25
+    end)
+
+    [older, latest] =
+      Repo.all(
+        from j in Oban.Job,
+          where: j.worker == "MaveCore.Workers.TimecodeThumbnailWorker",
+          order_by: j.id
+      )
+
+    assert latest.queue == "flow_media"
+    assert latest.args["video_id"] == embed.asset.current_video.id
+    assert :ok = TimecodeThumbnailWorker.perform(older)
+    refute_received {:render_thumbnail, _, _, _}
+
+    Process.put(:thumbnail_source_missing, true)
+    assert {:error, :not_found} = TimecodeThumbnailWorker.perform(latest)
+
+    assert {:error, :not_found} =
+             FlowStorageAdapterStub.get(bucket, "#{embed.hash}/manifest.json", space.region)
+
+    Process.delete(:thumbnail_source_missing)
+
+    current = Repo.get!(Embed, embed.id)
+
+    Process.put(:during_thumbnail_render, fn ->
+      {:ok, _} = Embeds.update_settings(current, %{poster_time_second: 2.75})
+    end)
+
+    assert :ok = TimecodeThumbnailWorker.perform(latest)
+
+    assert {:error, :not_found} =
+             FlowStorageAdapterStub.get(bucket, "#{embed.hash}/thumbnail.jpg", space.region)
+
+    {:ok, _} = Embeds.update_settings(current, %{poster_time_second: 0.25})
+    assert :ok = TimecodeThumbnailWorker.perform(latest)
+
+    for format <- ["jpg", "webp", "avif"] do
+      assert_received {:render_thumbnail, 0.25, ^format, 0}
+    end
+
+    assert {:ok, "thumbnail jpg at 0.25"} =
+             FlowStorageAdapterStub.get(bucket, "#{embed.hash}/thumbnail.jpg", space.region)
+
+    assert {:ok, manifest} =
+             FlowStorageAdapterStub.get(bucket, "#{embed.hash}/manifest.json", space.region)
+
+    assert Jason.decode!(manifest)["settings"]["poster"] == 0.25
   end
 
   test "publish_settings materializes timestamp thumbnail files at current version and root" do
