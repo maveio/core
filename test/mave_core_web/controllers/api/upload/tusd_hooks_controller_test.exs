@@ -12,6 +12,7 @@ defmodule MaveCoreWeb.Api.Upload.TusdHooksControllerTest do
   alias MaveCore.Embeds.SettingsSerializer
   alias MaveCore.Flow
   alias MaveCore.Flow.Run
+  alias MaveCore.Flow.Steps.Support
   alias MaveCore.Repo
   alias MaveCore.Spaces
   alias MaveCore.Spaces.Space
@@ -747,6 +748,43 @@ defmodule MaveCoreWeb.Api.Upload.TusdHooksControllerTest do
     original_asset = Repo.get!(Asset, embed.asset_id) |> Repo.preload([:current_video])
     original_video_id = original_asset.current_video_id
 
+    flow_run = finish_replacement(conn, embed)
+    assert flow_run.input["version"] == 1
+
+    assert refreshed_asset = Repo.get!(Asset, embed.asset_id)
+    refute refreshed_asset.current_video_id == original_video_id
+
+    assert refreshed_video = Repo.get!(Video, refreshed_asset.current_video_id)
+    assert refreshed_video.status == "preparing"
+  end
+
+  test "a private replacement keeps the upload private and signs the encoder read", %{conn: conn} do
+    {:ok, _template} = Flow.create_template(%{"slug" => "upload_test", "name" => "Upload Test"})
+    {:ok, _version} = Flow.create_version("upload_test", %{"definition" => @definition})
+
+    embed =
+      space_fixture()
+      |> video_embed_fixture(%{name: "Private replacement"})
+      |> Ecto.Changeset.change(playback_visibility: :private, playback_status: :private)
+      |> Repo.update!()
+
+    input = finish_replacement(conn, embed).input
+    refute Map.has_key?(input, "upload_public_url")
+    refute Map.has_key?(input, "upload_ffmpeg_input_url")
+
+    refute FlowStorageAdapterStub.public?(
+             "mave-upload",
+             "uploads/replacement.mp4",
+             @upload_source_region
+           )
+
+    assert {:ok, "https://storage.example/mave-upload/uploads/replacement.mp4?signature=test"} =
+             Support.encoding_booster_input_url(input, input["source_url"], %{},
+               prefer_source_storage: true
+             )
+  end
+
+  defp finish_replacement(conn, embed) do
     conn =
       post(conn, ~p"/internal/upload-hooks/tusd?secret=hook_secret", %{
         "Type" => "post-finish",
@@ -770,14 +808,7 @@ defmodule MaveCoreWeb.Api.Upload.TusdHooksControllerTest do
 
     assert %{"status" => "ok", "flow_run_id" => flow_run_id} = json_response(conn, 200)
 
-    assert flow_run = Flow.get_run(flow_run_id)
-    assert flow_run.input["version"] == 1
-
-    assert refreshed_asset = Repo.get!(Asset, embed.asset_id)
-    refute refreshed_asset.current_video_id == original_video_id
-
-    assert refreshed_video = Repo.get!(Video, refreshed_asset.current_video_id)
-    assert refreshed_video.status == "preparing"
+    Flow.get_run(flow_run_id)
   end
 
   test "space default flow template is used when upload metadata does not override it", %{

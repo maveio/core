@@ -1116,16 +1116,7 @@ defmodule MaveCore.Flow.Steps.Support do
 
   defp storage_ffmpeg_input_url(storage_adapter, bucket, key, region, source_ref) do
     if direct_storage_ffmpeg_input?() do
-      presigned_url =
-        if not upload_bucket?(bucket) and
-             function_exported?(storage_adapter, :presigned_get_url, 4) do
-          storage_adapter.presigned_get_url(bucket, key, region, expires: 2 * 60 * 60)
-          |> normalize_ffmpeg_input_url()
-        else
-          {:error, :unsupported}
-        end
-
-      case presigned_url do
+      case presigned_input_url(storage_adapter, bucket, key, region) do
         {:ok, _url} = result ->
           result
 
@@ -1154,34 +1145,32 @@ defmodule MaveCore.Flow.Steps.Support do
   defp encoding_booster_storage_url(bucket, key, region, source_ref, source_url, opts) do
     storage_adapter = Application.get_env(:mave_core, :flow_storage_adapter, Storage)
 
-    presigned_url =
-      if presigned_booster_input?(bucket, opts) and
-           function_exported?(storage_adapter, :presigned_get_url, 4) do
-        storage_adapter.presigned_get_url(bucket, key, region, expires: 2 * 60 * 60)
-        |> normalize_ffmpeg_input_url()
-      else
-        {:error, :unsupported}
-      end
-
-    storage_url =
-      if function_exported?(storage_adapter, :ffmpeg_input_url, 3) do
-        storage_adapter.ffmpeg_input_url(bucket, key, region)
-        |> normalize_ffmpeg_input_url()
-      else
-        {:error, :unsupported}
-      end
-
-    case presigned_url do
+    case presigned_input_url(storage_adapter, bucket, key, region) do
       {:ok, url} ->
         encoding_booster_https_url(url)
 
       {:error, _reason} ->
+        storage_url =
+          if function_exported?(storage_adapter, :ffmpeg_input_url, 3) do
+            storage_adapter.ffmpeg_input_url(bucket, key, region)
+            |> normalize_ffmpeg_input_url()
+          else
+            {:error, :unsupported}
+          end
+
         encoding_booster_unsigned_storage_url(storage_url, source_ref, source_url, opts)
     end
   end
 
-  defp presigned_booster_input?(bucket, opts) do
-    Keyword.get(opts, :prefer_video_rendition, false) or not upload_bucket?(bucket)
+  # Replacement uploads can already be private before the original is copied.
+  defp presigned_input_url(storage_adapter, bucket, key, region) do
+    if Code.ensure_loaded?(storage_adapter) and
+         function_exported?(storage_adapter, :presigned_get_url, 4) do
+      storage_adapter.presigned_get_url(bucket, key, region, expires: 2 * 60 * 60)
+      |> normalize_ffmpeg_input_url()
+    else
+      {:error, :unsupported}
+    end
   end
 
   defp upload_bucket?(bucket) when is_binary(bucket) do
