@@ -406,6 +406,78 @@ defmodule MaveCore.SpacesTest do
     assert %{} = Accounts.get_membership(invitee, space)
   end
 
+  test "validate_api_jwt_for_space accepts the same subjects as validate_api_jwt without a space lookup",
+       %{space: space} do
+    {:ok, %Key{} = key} = Spaces.create_key(space)
+
+    {:ok, other_user} =
+      Accounts.create_user("jwt-space-#{System.unique_integer([:positive])}@example.com")
+
+    other_space = other_user.current_space_membership.space
+    {:ok, %Key{} = other_key} = Spaces.create_key(other_space)
+
+    test_pid = self()
+    handler = "jwt-space-queries-#{System.unique_integer([:positive])}"
+
+    :telemetry.attach(
+      handler,
+      [:mave_core, :repo, :query],
+      fn _event, _measurements, %{source: source}, _config ->
+        if self() == test_pid, do: send(test_pid, {:query_source, source})
+      end,
+      nil
+    )
+
+    try do
+      for sub <- [space.hash, space.hash <> "AAAAAAAAAA"] do
+        token = signed_api_jwt(key, %{"sub" => sub})
+
+        assert {:ok, %{key: %Key{id: key_id}, space: %Space{id: space_id}}} =
+                 Spaces.validate_api_jwt_for_space(token, space)
+
+        assert {key_id, space_id} == {key.id, space.id}
+      end
+
+      refute_received {:query_source, "spaces"}
+    after
+      :telemetry.detach(handler)
+    end
+
+    for sub <- [space.hash, space.hash <> "AAAAAAAAAA"] do
+      assert {:ok, _claims} = Spaces.validate_api_jwt(signed_api_jwt(key, %{"sub" => sub}), false)
+    end
+
+    assert {:ok, _claims} =
+             Spaces.validate_api_jwt_for_space(signed_api_jwt(key, %{"sub" => space.id}), space)
+
+    # Another space's subject or key never validates against this space.
+    assert {:error, _reason} =
+             Spaces.validate_api_jwt_for_space(
+               signed_api_jwt(key, %{"sub" => other_space.hash}),
+               space
+             )
+
+    assert {:error, _reason} =
+             Spaces.validate_api_jwt_for_space(
+               signed_api_jwt(other_key, %{"sub" => space.hash}),
+               space
+             )
+
+    assert {:error, _reason} =
+             Spaces.validate_api_jwt_for_space(
+               signed_api_jwt(key, %{"sub" => other_space.id}),
+               space
+             )
+
+    deleted = %{space | deleted_at: DateTime.utc_now()}
+
+    assert {:error, _reason} =
+             Spaces.validate_api_jwt_for_space(
+               signed_api_jwt(key, %{"sub" => space.hash}),
+               deleted
+             )
+  end
+
   defp signed_api_jwt(%Key{} = key, claims) when is_map(claims) do
     encoded_header = encode_jwt_segment(%{"alg" => "HS256", "typ" => "JWT"})
     encoded_claims = encode_jwt_segment(claims)

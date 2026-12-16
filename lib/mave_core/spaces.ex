@@ -466,6 +466,25 @@ defmodule MaveCore.Spaces do
 
   def validate_api_jwt(_jwt_string, _mark_use), do: {:error, "Invalid JWT (sub is required)"}
 
+  @doc """
+  Validates an API JWT against the keys of an already loaded space, without
+  marking the key as used. The subject must still refer to that space, exactly
+  as `validate_api_jwt/2` requires; hash subjects need no space lookup.
+  """
+  def validate_api_jwt_for_space(jwt_string, %Space{} = space) when is_binary(jwt_string) do
+    with {:ok, %{"sub" => sub} = claims} <- peek_jwt_claims(jwt_string),
+         :ok <- validate_jwt_time_claims(claims),
+         true <- jwt_subject_in_space?(sub, space),
+         {:ok, %Key{} = key} <- matching_jwt_key(space, jwt_string) do
+      {:ok, %{claims: claims, key: key, space: space}}
+    else
+      _error -> {:error, "Invalid JWT (sub is required)"}
+    end
+  end
+
+  def validate_api_jwt_for_space(_jwt_string, _space),
+    do: {:error, "Invalid JWT (sub is required)"}
+
   def get_key_for_space(%Space{id: space_id}, key_id) when is_binary(key_id) do
     from(k in Key,
       where: k.id == ^key_id and k.space_id == ^space_id
@@ -844,6 +863,27 @@ defmodule MaveCore.Spaces do
         end
     end
   end
+
+  # Mirrors jwt_space_candidates/1 for a single known space.
+  defp jwt_subject_in_space?(_sub, %Space{deleted_at: %DateTime{}}), do: false
+
+  defp jwt_subject_in_space?(sub, %Space{} = space) when is_binary(sub) do
+    cond do
+      byte_size(sub) == 15 ->
+        normalize_space_hash(binary_part(sub, 0, 5)) == space.hash
+
+      byte_size(sub) == 5 ->
+        normalize_space_hash(sub) == space.hash
+
+      true ->
+        case LegacyShortUUID.cast(sub) do
+          {:ok, id} -> Enum.any?(list_space_by_scope_id(id), &(&1.id == space.id))
+          :error -> false
+        end
+    end
+  end
+
+  defp jwt_subject_in_space?(_sub, _space), do: false
 
   defp list_space_by_scope_id(id) do
     case list_space_by_id(id) do

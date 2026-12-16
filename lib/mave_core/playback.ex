@@ -112,7 +112,7 @@ defmodule MaveCore.Playback do
   end
 
   defp authorize_jwt(token, embed) do
-    with {:ok, %{claims: claims, key: key, space: space}} <- Spaces.validate_api_jwt(token, false),
+    with {:ok, %{claims: claims, key: key, space: space}} <- validate_jwt(token, embed),
          true <- space.id == embed.space_id and is_nil(key.purpose),
          true <- is_nil(claims["exp"]) or claims["exp"] > System.system_time(:second),
          true <- scope_allows?(space, embed, claims["sub"]),
@@ -127,6 +127,13 @@ defmodule MaveCore.Playback do
       _ -> {:error, :unauthorized}
     end
   end
+
+  # Media requests already loaded the embed's space, so the JWT is checked
+  # against that space's keys without resolving the space from its subject.
+  defp validate_jwt(token, %Embed{space: %Space{} = space}),
+    do: Spaces.validate_api_jwt_for_space(token, space)
+
+  defp validate_jwt(token, _embed), do: Spaces.validate_api_jwt(token, false)
 
   defp authorize_dashboard(token, %Embed{} = embed) do
     with {:ok, %{embed_id: id, space_id: space_id, expires_at: expires_at}} <-
