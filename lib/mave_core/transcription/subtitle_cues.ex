@@ -176,7 +176,12 @@ defmodule MaveCore.Transcription.SubtitleCues do
   defp split_segment(segment) do
     start_time = max(number(get(segment, :start)) || 0.0, 0.0)
     end_time = max(number(get(segment, :end)) || start_time + 0.5, start_time + 0.1)
-    tokens = segment |> get(:text) |> to_string() |> String.split(~r/\s+/u, trim: true)
+    split_text(to_string(get(segment, :text)), start_time, end_time)
+  end
+
+  # Translations must stay inside the original window, even for very short cues.
+  def split_text(text, start_time, end_time) do
+    tokens = String.split(text, ~r/\s+/u, trim: true)
     # A single unbroken token may be longer than a line (for example a URL).
     tokens = Enum.flat_map(tokens, &split_long_token/1)
     count = length(tokens)

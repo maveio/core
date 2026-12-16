@@ -231,7 +231,7 @@ defmodule MaveCore.Workers.SubtitleTranslationWorker do
         &{&1.id, Map.fetch!(translations, cue_key(&1))}
       )
 
-    SubtitleDocument.render(editor.document, texts)
+    SubtitleDocument.render_translation(editor.document, texts)
   end
 
   def validate_translation(cues, translated) when length(cues) == length(translated) do
