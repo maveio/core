@@ -53,6 +53,7 @@ defmodule MaveCore.Application do
     [
       MaveCore.Repo,
       MaveCore.ClickHouseRepo,
+      MaveCore.Metrics.UserAgent,
       MaveCore.Metrics.IngestionBuffer
     ]
   end
