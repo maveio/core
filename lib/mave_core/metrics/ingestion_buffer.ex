@@ -6,6 +6,7 @@ defmodule MaveCore.Metrics.IngestionBuffer do
   alias Broadway.Message
   alias MaveCore.ClickHouseRepo
   alias MaveCore.EmbedId
+  alias MaveCore.Metrics.UserAgent
 
   def start_link(_opts) do
     batch_timeout =
@@ -47,21 +48,16 @@ defmodule MaveCore.Metrics.IngestionBuffer do
 
   @impl true
   def handle_message(_, message, _) do
-    # Validate or transform message
-    event = message.data
-
-    # Ensure timestamp exists or default to now
-    timestamp = Map.get(event, "timestamp", DateTime.utc_now() |> DateTime.to_unix(:millisecond))
-
-    # Store prepared event
+    # Rows are formatted here, in the concurrent processors, so user agent
+    # parsing does not serialize behind the ClickHouse batchers.
     message
-    |> Message.put_data(Map.put(event, "timestamp", timestamp))
+    |> Message.update_data(&format_row/1)
     |> Message.put_batcher(:clickhouse)
   end
 
   @impl true
   def handle_batch(:clickhouse, messages, _batch_info, _context) do
-    formatted_rows = Enum.map(messages, &format_row(&1.data))
+    formatted_rows = Enum.map(messages, & &1.data)
 
     # We use schema-less insert_all.
     # Must use the dynamic database name.
@@ -89,10 +85,10 @@ defmodule MaveCore.Metrics.IngestionBuffer do
 
   defp format_row(row) do
     %{space_hash: space_hash, embed_hash: embed_hash} = split_embed_id(row["embed_id"])
-    %{client: client, os: os, device: device} = parse_user_agent(row["user_agent"])
+    timestamp = row["timestamp"] || System.system_time(:millisecond)
 
-    %{
-      timestamp: DateTime.from_unix!(row["timestamp"] * 1000, :microsecond),
+    Map.merge(UserAgent.fields(row["user_agent"]), %{
+      timestamp: DateTime.from_unix!(timestamp * 1000, :microsecond),
       name: row["name"],
       session_id: row["session_id"],
       space_hash: space_hash,
@@ -100,14 +96,8 @@ defmodule MaveCore.Metrics.IngestionBuffer do
       video_time: (row["video_time"] || 0.0) * 1.0,
       duration: (row["duration"] || 0.0) * 1.0,
       source_url: row["source_url"] || "",
-      component: row["component"] || "",
-      browser: sanitize(client.name),
-      browser_version: sanitize(client.version),
-      os: sanitize(os.name),
-      os_version: sanitize(os.version),
-      device: sanitize(device.type, "desktop"),
-      device_brand: sanitize(device.brand)
-    }
+      component: row["component"] || ""
+    })
   end
 
   defp split_embed_id(embed_id) when is_binary(embed_id) do
@@ -118,31 +108,4 @@ defmodule MaveCore.Metrics.IngestionBuffer do
   end
 
   defp split_embed_id(_embed_id), do: %{space_hash: "", embed_hash: ""}
-
-  defp parse_user_agent(user_agent) do
-    parsed_ua = UAInspector.parse(user_agent || "")
-
-    %{
-      client: parsed_field(parsed_ua, :client, %{name: "Unknown", version: ""}),
-      os: parsed_field(parsed_ua, :os, %{name: "Unknown", version: ""}),
-      device: parsed_field(parsed_ua, :device, %{type: "desktop", brand: "", model: ""})
-    }
-  end
-
-  defp parsed_field(parsed_ua, field, default) when is_map(parsed_ua) do
-    parsed_ua
-    |> Map.get(field)
-    |> default_map(default)
-  end
-
-  defp parsed_field(_parsed_ua, _field, default), do: default
-
-  defp default_map(value, _default) when is_map(value), do: value
-  defp default_map(_value, default), do: default
-
-  defp sanitize(val, default \\ "Unknown")
-  defp sanitize(:unknown, default), do: default
-  defp sanitize(nil, default), do: default
-  defp sanitize(val, _) when is_binary(val), do: val
-  defp sanitize(val, _), do: to_string(val)
 end
