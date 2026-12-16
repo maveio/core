@@ -94,6 +94,33 @@ defmodule MaveCoreWeb.Api.LegacyEmbedControllerTest do
     assert video["ready"] == true
   end
 
+  test "GET /api/v1/:embed_id runs each database query once", %{
+    conn: conn,
+    space: space,
+    root_video: root_video
+  } do
+    test_pid = self()
+    handler = "legacy-embed-queries-#{System.unique_integer([:positive])}"
+
+    :telemetry.attach(
+      handler,
+      [:mave_core, :repo, :query],
+      fn _event, _measurements, %{query: query, params: params}, _config ->
+        if self() == test_pid, do: send(test_pid, {:query, query, params})
+      end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    assert %{"id" => _id} =
+             conn |> get(~p"/api/v1/#{space.hash <> root_video.hash}") |> json_response(200)
+
+    queries = collect_queries([])
+    assert queries != []
+    assert queries |> Enum.frequencies() |> Enum.filter(fn {_query, count} -> count > 1 end) == []
+  end
+
   test "GET /v1/:embed_id works on the configured API host", %{
     conn: conn,
     space: space,
@@ -367,6 +394,14 @@ defmodule MaveCoreWeb.Api.LegacyEmbedControllerTest do
   end
 
   defp base64url(value), do: Base.url_encode64(value, padding: false)
+
+  defp collect_queries(queries) do
+    receive do
+      {:query, query, params} -> collect_queries([{query, params} | queries])
+    after
+      0 -> queries
+    end
+  end
 
   defp restore_env(key, nil), do: Application.delete_env(:mave_core, key)
   defp restore_env(key, value), do: Application.put_env(:mave_core, key, value)
