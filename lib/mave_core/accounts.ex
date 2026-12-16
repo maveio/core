@@ -357,10 +357,10 @@ defmodule MaveCore.Accounts do
         membership
 
       nil ->
-        direct_space_ids = direct_space_ids(user_id)
-
         from(m in Membership,
-          where: m.space_id == ^space_id and m.owner_space_id in ^direct_space_ids,
+          where:
+            m.space_id == ^space_id and
+              m.owner_space_id in subquery(direct_space_ids_query(user_id)),
           limit: 1
         )
         |> Repo.one()
@@ -900,11 +900,11 @@ defmodule MaveCore.Accounts do
     |> Repo.one()
   end
 
+  # Direct spaces stay a subquery, so each access check is one round trip.
   defp accessible_membership_query(user_id) do
-    direct_space_ids = direct_space_ids(user_id)
-
     from(m in Membership,
-      where: m.user_id == ^user_id or m.owner_space_id in ^direct_space_ids
+      where:
+        m.user_id == ^user_id or m.owner_space_id in subquery(direct_space_ids_query(user_id))
     )
   end
 
@@ -928,14 +928,13 @@ defmodule MaveCore.Accounts do
     |> select([m], m.space_id)
   end
 
-  defp direct_space_ids(user_id) do
+  defp direct_space_ids_query(user_id) do
     from(m in Membership,
       where: m.user_id == ^user_id,
       join: s in assoc(m, :space),
       where: is_nil(s.deleted_at),
       select: m.space_id
     )
-    |> Repo.all()
   end
 
   defp maybe_create_domain(%Space{} = space, attrs) when is_map(attrs) do
