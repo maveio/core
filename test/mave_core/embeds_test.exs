@@ -23,6 +23,33 @@ defmodule MaveCore.EmbedsTest do
     end
   end
 
+  test "get_embed_by_hashes loads the space once, through the join" do
+    space = space_fixture()
+    video = video_embed_fixture(space, %{name: "Hash Lookup Video"})
+    handler = "embed-hash-lookup-#{System.unique_integer([:positive])}"
+    test_pid = self()
+
+    :telemetry.attach(
+      handler,
+      [:mave_core, :repo, :query],
+      fn _event, _measurements, %{source: source}, _config ->
+        send(test_pid, {:query_source, source})
+      end,
+      nil
+    )
+
+    embed =
+      try do
+        Embeds.get_embed_by_hashes(space.hash, video.hash)
+      after
+        :telemetry.detach(handler)
+      end
+
+    assert embed.space.id == space.id
+    assert embed.asset.current_video.id
+    refute_received {:query_source, "spaces"}
+  end
+
   test "resolve_dashboard_embed accepts uuid, shortuuid, public id and hash" do
     space = space_fixture()
     video = video_embed_fixture(space, %{name: "Resolver Video"})
