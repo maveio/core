@@ -116,7 +116,7 @@ defmodule MaveCore.PublicApi do
         page_metadata(page, per_page, count)
         |> Map.merge(%{
           name: jwt_collection_name(collection_root),
-          videos: Enum.map(videos, &video_response(space, &1)),
+          videos: list_item_responses(space, videos),
           embeds: Enum.map(videos, &embed_payload(space, &1)),
           collections: Enum.map(folders, &collection_response(space, &1, folder_counts)),
           metrics_key: nil
@@ -165,7 +165,28 @@ defmodule MaveCore.PublicApi do
     end
   end
 
-  def video_response(%Space{} = space, %Embed{type: :video} = embed) do
+  @doc """
+  Serializes a list of video and collection embeds for list responses.
+
+  Subtitle languages, renditions and folder counts are loaded for the whole
+  list at once instead of once per item.
+  """
+  def list_item_responses(%Space{} = space, embeds) when is_list(embeds) do
+    details = video_details(embeds)
+
+    folder_counts =
+      Embeds.folder_video_counts(space, for(%Embed{type: :collection, id: id} <- embeds, do: id))
+
+    Enum.map(embeds, fn
+      %Embed{type: :collection} = embed -> collection_response(space, embed, folder_counts)
+      %Embed{type: :video} = embed -> video_response(space, embed, details)
+    end)
+  end
+
+  def video_response(%Space{} = space, %Embed{type: :video} = embed),
+    do: video_response(space, embed, video_details([embed]))
+
+  defp video_response(%Space{} = space, %Embed{type: :video} = embed, {subtitles, renditions}) do
     current_video = current_video(embed)
 
     if embed.version == 2 do
@@ -182,8 +203,8 @@ defmodule MaveCore.PublicApi do
         last_upload: maybe_unix(current_video && current_video.inserted_at),
         language: current_video && current_video.language,
         created: maybe_unix(embed.inserted_at),
-        subtitles: subtitle_languages(embed),
-        renditions: video_renditions(current_video)
+        subtitles: video_detail(subtitles, current_video),
+        renditions: video_detail(renditions, current_video)
       }
     else
       %{
@@ -196,6 +217,52 @@ defmodule MaveCore.PublicApi do
         created: maybe_unix(embed.inserted_at)
       }
     end
+  end
+
+  defp video_detail(details, %Video{id: id}), do: Map.get(details, id, [])
+  defp video_detail(_details, _current_video), do: []
+
+  # Version 1 responses do not include subtitles or renditions.
+  defp video_details(embeds) do
+    video_ids =
+      for %Embed{type: :video, version: 2} = embed <- embeds,
+          %Video{id: id} <- [current_video(embed)],
+          uniq: true,
+          do: id
+
+    if video_ids == [] do
+      {%{}, %{}}
+    else
+      {subtitle_languages_by_video(video_ids), video_renditions_by_video(video_ids)}
+    end
+  end
+
+  defp subtitle_languages_by_video(video_ids) do
+    from(subtitle in Subtitle,
+      where: subtitle.video_id in ^video_ids and not is_nil(subtitle.language),
+      order_by: [asc: subtitle.inserted_at],
+      select: {subtitle.video_id, subtitle.language}
+    )
+    |> Repo.all()
+    |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+  end
+
+  @rendition_sizes ~w(sd hd fhd qhd uhd)
+
+  defp video_renditions_by_video(video_ids) do
+    from(r in "renditions",
+      where: r.video_id in type(^video_ids, {:array, MaveCore.Ecto.LegacyShortUUID}),
+      where: r.type == "video" and r.progress >= 100,
+      where: r.size in ^@rendition_sizes,
+      distinct: true,
+      select: {type(r.video_id, MaveCore.Ecto.LegacyShortUUID), r.size}
+    )
+    |> Repo.all()
+    |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+    |> Map.new(fn {video_id, sizes} ->
+      {video_id,
+       Enum.sort_by(sizes, &Enum.find_index(@rendition_sizes, fn size -> size == &1 end))}
+    end)
   end
 
   def webhook_video_response(%Space{} = space, %Embed{type: :video} = embed) do

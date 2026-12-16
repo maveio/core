@@ -399,6 +399,95 @@ defmodule MaveCoreWeb.Api.VideosControllerTest do
     assert %{"error" => "This video embed does not exist."} = json_response(conn, 404)
   end
 
+  test "GET /api/v1/videos loads subtitles and renditions once for the whole page", %{
+    conn: conn,
+    auth: auth,
+    space: space,
+    video: first
+  } do
+    {:ok, second} = Embeds.create_video_embed(space, %{name: "Second Video"})
+    {:ok, third} = Embeds.create_video_embed(space, %{name: "Third Video"})
+    now = DateTime.utc_now() |> DateTime.truncate(:microsecond)
+
+    expected =
+      for {embed, languages, sizes} <- [
+            {first, ["en", "nl"], ["hd", "sd"]},
+            {second, ["de"], ["fhd"]},
+            {third, [], []}
+          ],
+          into: %{} do
+        current_video =
+          %Video{}
+          |> Video.changeset(%{asset_id: embed.asset_id, status: "ready", file_name: "v.mp4"})
+          |> Repo.insert!()
+
+        embed.asset
+        |> Ecto.Changeset.change(current_video_id: current_video.id)
+        |> Repo.update!()
+
+        for language <- languages do
+          %Subtitle{}
+          |> Subtitle.changeset(%{
+            video_id: current_video.id,
+            language: language,
+            path: "#{embed.hash}/subtitle_#{language}.vtt"
+          })
+          |> Repo.insert!()
+        end
+
+        Repo.insert_all(
+          "renditions",
+          for size <- sizes do
+            %{
+              id: MaveCore.LegacyShortUUID.dump!(Ecto.UUID.generate()),
+              video_id: MaveCore.LegacyShortUUID.dump!(current_video.id),
+              rendition_key: "videos/#{embed.hash}-#{size}.mp4",
+              type: "video",
+              codec: "h264",
+              container: "mp4",
+              size: size,
+              progress: 100,
+              file_size: 1,
+              inserted_at: now,
+              updated_at: now
+            }
+          end
+        )
+
+        {space.hash <> embed.hash, {languages, Enum.reverse(sizes)}}
+      end
+
+    test_pid = self()
+    handler = "videos-list-queries-#{System.unique_integer([:positive])}"
+
+    :telemetry.attach(
+      handler,
+      [:mave_core, :repo, :query],
+      fn _event, _measurements, %{source: source}, _config ->
+        send(test_pid, {:query_source, source})
+      end,
+      nil
+    )
+
+    conn =
+      try do
+        conn |> put_req_header("authorization", auth) |> get(~p"/api/v1/videos")
+      after
+        :telemetry.detach(handler)
+      end
+
+    actual =
+      for %{"id" => id, "subtitles" => subtitles, "renditions" => renditions} <-
+            json_response(conn, 200)["data"],
+          into: %{},
+          do: {id, {subtitles, renditions}}
+
+    assert actual == expected
+    sources = Enum.frequencies(query_sources([]))
+    assert sources["subtitles"] == 1
+    assert sources["renditions"] == 1
+  end
+
   test "GET /api/v1/videos/:hash returns old rendition size list", %{
     conn: conn,
     auth: auth,
@@ -1112,6 +1201,14 @@ defmodule MaveCoreWeb.Api.VideosControllerTest do
       fun.()
     after
       if is_nil(previous), do: System.delete_env(name), else: System.put_env(name, previous)
+    end
+  end
+
+  defp query_sources(sources) do
+    receive do
+      {:query_source, source} -> query_sources([source | sources])
+    after
+      0 -> sources
     end
   end
 end
