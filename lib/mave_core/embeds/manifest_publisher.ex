@@ -29,7 +29,10 @@ defmodule MaveCore.Embeds.ManifestPublisher do
     bucket = Storage.bucket_for_space(embed.space.hash, embed.space.region)
     region = embed.space.region
 
-    with {:ok, manifest, version} <- fetch_or_build_manifest(storage, bucket, embed, region),
+    version = Embeds.current_video_version(embed)
+
+    with {:ok, manifest, version} <-
+           fetch_or_build_manifest(storage, bucket, embed, region, version),
          updated_manifest <- update_manifest(manifest, embed, version, opts),
          json <- Jason.encode!(updated_manifest),
          :ok <- put_manifest(storage, bucket, embed.hash, version, json, region) do
@@ -45,14 +48,17 @@ defmodule MaveCore.Embeds.ManifestPublisher do
     bucket = Storage.bucket_for_space(embed.space.hash, embed.space.region)
     region = embed.space.region
 
-    with {:ok, manifest, version} <- fetch_or_build_manifest(storage, bucket, embed, region) do
+    # The embed was just preloaded, so its current video gives the version
+    # without reloading the associations.
+    version = Embeds.current_video_version(current_video(embed))
+
+    with {:ok, manifest, version} <-
+           fetch_or_build_manifest(storage, bucket, embed, region, version) do
       {:ok, update_manifest(manifest, embed, version, opts)}
     end
   end
 
-  defp fetch_or_build_manifest(storage, bucket, %Embed{} = embed, region) do
-    version = Embeds.current_video_version(embed)
-
+  defp fetch_or_build_manifest(storage, bucket, %Embed{} = embed, region, version) do
     storage
     |> find_existing_manifest(bucket, embed.hash, version, region)
     |> case do
@@ -172,10 +178,12 @@ defmodule MaveCore.Embeds.ManifestPublisher do
       "created_at" => DateTime.to_unix(embed.inserted_at || DateTime.utc_now()),
       "id" => SettingsSerializer.public_embed_id(embed.space, embed),
       "name" => embed.hash,
-      "poster" => manifest_poster(embed, version, %{}),
+      # update_manifest/4 always replaces the poster renditions and subtitles,
+      # so the fallback leaves out the queries that would load them twice.
+      "poster" => SettingsSerializer.manifest_poster(embed.space, embed, embed.settings, %{}),
       "settings" => SettingsSerializer.manifest_settings(embed.settings),
       "space_id" => embed.space.hash,
-      "subtitles" => manifest_subtitles(embed, version),
+      "subtitles" => [],
       "video" => %{
         "aspect_ratio" => manifest_video_aspect_ratio(current_video, embed.settings),
         "audio" => has_audio,
