@@ -401,6 +401,34 @@ defmodule MaveCoreWeb.Api.PlaybackControllerTest do
     end
   end
 
+  test "segment requests load only the embed and its space", context do
+    {:ok, embed} = Embeds.create_video_embed(context.space, %{visibility: :private})
+    token = sign(context.read_key, %{"sub" => context.space.hash <> embed.hash})
+    path = "/api/v1/playback/media/#{context.space.hash <> embed.hash}/h264_hd_hls/segment_000.ts"
+    test_pid = self()
+    handler = "playback-segment-queries-#{System.unique_integer([:positive])}"
+
+    :telemetry.attach(
+      handler,
+      [:mave_core, :repo, :query],
+      fn _event, _measurements, %{source: source}, _config ->
+        send(test_pid, {:query_source, source})
+      end,
+      nil
+    )
+
+    conn =
+      try do
+        get(build_conn(), path <> "?" <> URI.encode_query(%{token: token}))
+      after
+        :telemetry.detach(handler)
+      end
+
+    assert conn.status == 302
+    refute_received {:query_source, "assets"}
+    refute_received {:query_source, "videos"}
+  end
+
   test "space media host serves JWT playlists and keeps management routes closed", context do
     Application.put_env(:mave_core, :playback_origin, "https://signed.example.test")
     {:ok, embed} = Embeds.create_video_embed(context.space, %{visibility: :private})
