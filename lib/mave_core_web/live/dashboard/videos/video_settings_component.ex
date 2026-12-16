@@ -2914,8 +2914,6 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
   attr :id, :string, required: true
   attr :event, :string, required: true
   attr :label, :string, required: true
-  attr :detail, :string, default: nil
-  attr :show_label, :boolean, default: false
   attr :myself, :any, required: true
   attr :disabled, :boolean, required: true
 
@@ -2927,18 +2925,77 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
       phx-click={@event}
       phx-target={@myself}
       disabled={@disabled}
-      title={if @detail, do: "#{@label} · #{@detail}", else: @label}
+      title={@label}
       aria-label={@label}
-      aria-describedby={if @detail, do: "#{@id}-detail"}
-      class={[
-        "inline-flex h-6 shrink-0 cursor-pointer items-center justify-center rounded-sm bg-stone-800 text-stone-400 hover:bg-stone-600 disabled:pointer-events-none disabled:opacity-50",
-        if(@show_label, do: "gap-1.5 px-2 text-xs font-medium", else: "w-6")
-      ]}
+      class="inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-sm bg-stone-800 text-stone-400 hover:bg-stone-600 disabled:pointer-events-none disabled:opacity-50"
     >
       <.icon name="hero-sparkles" class="size-4 shrink-0" />
-      <span :if={@show_label}>{@label}</span>
     </button>
-    <span :if={@detail} id={"#{@id}-detail"} class="sr-only">{@detail}</span>
+    """
+  end
+
+  defp generation_hint(notice) do
+    [gettext("Uses the original video language."), notice[:hint]]
+    |> Enum.reject(&is_nil/1)
+    |> Enum.join(" ")
+  end
+
+  defp generation_card(assigns) do
+    assigns = assign(assigns, :hint, generation_hint(assigns.notice))
+
+    ~H"""
+    <div
+      id={if @notice.manual?, do: "audio-description-empty", else: "ad-generation-notice"}
+      phx-window-focus="refresh_description_notice"
+      phx-target={@myself}
+      class="rounded-sm bg-stone-800/70 text-xs"
+      aria-live="polite"
+    >
+      <div :if={@notice.failure || @notice.title || @notice.detail} class="space-y-1 p-2 leading-4">
+        <p :if={@notice.failure} id="ad-generation-result" class="font-medium">
+          {if @notice.failure == :no_description_fits,
+            do: gettext("No narration fit this video."),
+            else: gettext("Generation failed")}
+        </p>
+        <p :if={@notice.failure == :generation_failed && @notice.ready?} class="text-stone-400/85">
+          {gettext("We couldn't generate an audio description for this video.")}
+        </p>
+        <p :if={@notice.title} class={if !@notice.failure, do: "font-medium"}>{@notice.title}</p>
+        <p :if={@notice.detail} class="text-stone-400/85">{@notice.detail}</p>
+      </div>
+
+      <.link
+        :if={@notice.purchase_path}
+        href={@notice.purchase_path}
+        target="_blank"
+        rel="noopener"
+        class="flex w-full items-center gap-1.5 font-medium rounded-b-sm border-t border-stone-900 bg-stone-800 px-2 py-1.5 text-stone-400 hover:bg-stone-700 focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-blue-500"
+      >
+        <.icon name="hero-plus" class="size-4 shrink-0" />
+        {@notice.purchase_label}
+      </.link>
+      <button
+        :if={@notice.ready?}
+        id={
+          if @notice.manual?, do: "generate-audio-description", else: "generate-skipped-description"
+        }
+        type="button"
+        phx-click={
+          if @notice.manual?, do: "generate_audio_description", else: "generate_skipped_description"
+        }
+        title={@hint}
+        aria-describedby="ad-generation-hint"
+        phx-target={@myself}
+        phx-disable-with={gettext("Queuing…")}
+        class="flex w-full cursor-pointer items-center gap-1.5 font-medium rounded-b-sm border-t border-stone-900 bg-stone-800 px-2 py-1.5 text-left text-stone-400 hover:bg-stone-700 focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-blue-500"
+      >
+        <.icon name="hero-sparkles" class="size-4 shrink-0" />
+        {if @notice.failure == :generation_failed,
+          do: gettext("Try again"),
+          else: gettext("Generate audio description")}
+      </button>
+      <span :if={@notice.ready?} id="ad-generation-hint" class="sr-only">{@hint}</span>
+    </div>
     """
   end
 
@@ -3009,92 +3066,11 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
         phx-target={@myself}
       />
       <div class="p-3 space-y-2 text-sm text-stone-400">
-        <div
-          :if={match?(%{manual?: true}, @generation_notice)}
-          id="audio-description-empty"
-          phx-window-focus="refresh_description_notice"
-          phx-target={@myself}
-        >
-          <.media_action_button
-            id="generate-audio-description"
-            event="generate_audio_description"
-            label={gettext("Generate audio description")}
-            show_label
-            detail={
-              [
-                gettext("Uses the original video language"),
-                @generation_notice.detail,
-                if(@generation_notice.detail, do: gettext("A text draft also uses credits."))
-              ]
-              |> Enum.reject(&is_nil/1)
-              |> Enum.join(" · ")
-            }
-            myself={@myself}
-            disabled={!@generation_notice.ready?}
-          />
-          <p
-            :if={@generation_notice.failure}
-            id="ad-generation-result"
-            class="mt-1 text-xs text-stone-400"
-            aria-live="polite"
-          >
-            {if @generation_notice.failure == :no_description_fits,
-              do: gettext("Mave could not fit a spoken description into this video."),
-              else: gettext("Audio description could not be generated. Try again.")}
-          </p>
-        </div>
-        <div
-          :if={match?(%{manual?: true, ready?: false}, @generation_notice)}
-          id="ad-generation-credit"
-          class="flex flex-wrap items-baseline gap-x-2 gap-y-1 text-xs"
-          aria-live="polite"
-        >
-          <span>{@generation_notice.detail}</span>
-          <.link
-            :if={@generation_notice.purchase_path}
-            href={@generation_notice.purchase_path}
-            target="_blank"
-            rel="noopener"
-            class="underline hover:text-stone-300"
-          >
-            {@generation_notice.purchase_label}
-          </.link>
-        </div>
-        <div
-          :if={@generation_notice && !@generation_notice.manual? && is_nil(@audio_track_form)}
-          id="ad-generation-notice"
-          phx-window-focus="refresh_description_notice"
-          phx-target={@myself}
-          class="rounded-sm bg-stone-800/70 text-xs"
-          aria-live="polite"
-        >
-          <div :if={@generation_notice.title} class="px-2 py-2">
-            <p class="font-medium">{@generation_notice.title}</p>
-            <p class="mt-1 leading-4 text-stone-400/85">{@generation_notice.detail}</p>
-          </div>
-          <.link
-            :if={@generation_notice.purchase_path}
-            href={@generation_notice.purchase_path}
-            target="_blank"
-            rel="noopener"
-            class="flex w-full items-center justify-between gap-2 rounded-b-sm border-t border-stone-900 bg-stone-800 px-2 py-1.5 text-stone-400 hover:bg-stone-700 focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-blue-500"
-          >
-            {@generation_notice.purchase_label}
-            <.icon name="hero-arrow-top-right-on-square" class="h-3.5 w-3.5 shrink-0 text-stone-500" />
-          </.link>
-          <button
-            :if={@generation_notice.ready?}
-            id="generate-skipped-description"
-            type="button"
-            phx-click="generate_skipped_description"
-            phx-target={@myself}
-            phx-disable-with={gettext("Queuing…")}
-            class="flex w-full cursor-pointer items-center justify-between gap-2 rounded-b-sm border-t border-stone-900 bg-stone-800 px-2 py-1.5 text-left text-stone-400 hover:bg-stone-700 focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-blue-500"
-          >
-            {gettext("Generate audio description")}
-            <.icon name="hero-play" class="h-3.5 w-3.5 shrink-0 text-stone-500" />
-          </button>
-        </div>
+        <.generation_card
+          :if={@generation_notice && (@generation_notice.manual? || is_nil(@audio_track_form))}
+          notice={@generation_notice}
+          myself={@myself}
+        />
         <div
           :if={
             is_nil(@generation_notice) and !@has_tracks and @generated_tracks == [] and
