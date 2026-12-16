@@ -353,7 +353,30 @@ defmodule MaveCore.Analytics.Sessions do
         [space, bucket]
       ).rows
 
-    if unchanged?(existing, revision), do: :unchanged, else: build_bucket!(space, bucket)
+    cond do
+      unchanged?(existing, revision) -> :unchanged
+      existing == [] and revision == {0, "0"} -> publish_empty!(space, bucket)
+      true -> build_bucket!(space, bucket)
+    end
+  end
+
+  # A bucket without source events that was never published would build an
+  # empty generation in every table. Publish that empty generation directly
+  # instead of running the ClickHouse build queries.
+  defp publish_empty!(space_hash, bucket) do
+    generation = Ecto.UUID.generate()
+
+    Repo.query!(
+      """
+      INSERT INTO analytics_session_buckets
+        (space_hash, bucket, generation, source_rows, fingerprint, format_version, refresh_after, latest_event_at, updated_at, overview_ready, breakdown_generation)
+      VALUES ($1, $2, $3::text::uuid, 0, '0', $4, NULL, NULL, now(), true, $3::text::uuid)
+      ON CONFLICT (space_hash, bucket) DO NOTHING
+      """,
+      [space_hash, bucket, generation, Query.version()]
+    )
+
+    generation
   end
 
   defp build_bucket!(space_hash, bucket) do
