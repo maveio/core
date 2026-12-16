@@ -34,6 +34,61 @@ defmodule MaveCore.Analytics.SessionsTest do
     assert {:ok, 0} = Sessions.refresh_changed(limit: 32)
   end
 
+  test "empty buckets are published without ClickHouse builds and rebuilt once events arrive" do
+    pair(1, "AAAAA", "first", 20, 25, 0, 5)
+    [["AAAAA", bucket, _count, _fingerprint]] = ClickHouseRepo.query!(Query.inventory()).rows
+
+    test_pid = self()
+    handler = "empty-bucket-inserts-#{System.unique_integer([:positive])}"
+
+    :telemetry.attach(
+      handler,
+      [:mave_core, :click_house_repo, :query],
+      fn _event, _measurements, %{query: query, params: params}, _config ->
+        if String.contains?(query, "INSERT INTO"), do: send(test_pid, {:insert, params})
+      end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    assert {:ok, 16} = Sessions.refresh_changed(limit: 32)
+    assert_received {:insert, _params}
+    inserted_buckets = collect_insert_buckets([])
+    assert inserted_buckets == [bucket]
+
+    rows =
+      Repo.query!(
+        "SELECT bucket, source_rows, fingerprint, overview_ready, generation = breakdown_generation FROM analytics_session_buckets WHERE space_hash = 'AAAAA' ORDER BY bucket"
+      ).rows
+
+    assert length(rows) == 16
+
+    for [row_bucket, source_rows, fingerprint, ready, breakdown_ready] <- rows,
+        row_bucket != bucket do
+      assert {source_rows, fingerprint, ready, breakdown_ready} == {0, "0", true, true}
+    end
+
+    assert {:ok, 0} = Sessions.refresh_changed(limit: 32)
+
+    other_id =
+      Enum.find(2..256, fn id ->
+        uuid = "00000000-0000-0000-0000-" <> String.pad_leading(to_string(id), 12, "0")
+
+        [[other_bucket]] =
+          ClickHouseRepo.query!(
+            "SELECT modulo(cityHash64(toUUID({$0:String})), #{Query.buckets()})",
+            [uuid]
+          ).rows
+
+        other_bucket != bucket
+      end)
+
+    pair(other_id, "AAAAA", "second", 20, 25, 0, 5)
+    assert {:ok, 1} = Sessions.refresh_changed(limit: 32)
+    assert {:ok, %{views: %{year: 2}}} = Sessions.data("AAAAA")
+  end
+
   test "top videos use prepared sessions, preserve ordering and exclude short watches" do
     pair(1, "AAAAA", "popular", 20, 25, 0, 5)
     pair(2, "AAAAA", "popular", 20, 22, 0, 2)
@@ -755,5 +810,13 @@ defmodule MaveCore.Analytics.SessionsTest do
         position
       ]
     )
+  end
+
+  defp collect_insert_buckets(buckets) do
+    receive do
+      {:insert, [_space, bucket | _rest]} -> collect_insert_buckets([bucket | buckets])
+    after
+      0 -> Enum.uniq(buckets)
+    end
   end
 end
