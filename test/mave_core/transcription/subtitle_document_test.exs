@@ -43,6 +43,56 @@ defmodule MaveCore.Transcription.SubtitleDocumentTest do
     assert result == String.replace(@vtt, "Second line", "Changed &lt;text&gt; &amp; more")
   end
 
+  test "wraps translated dialogue without changing punctuation or reformatting manual edits" do
+    assert {:ok, document} = SubtitleDocument.parse(@vtt)
+    text = "We thought about it for a while, but decided to go ahead."
+    texts = %{"1" => text, "2" => "Still here…"}
+
+    assert {:ok, body} = SubtitleDocument.render_translation(document, texts)
+    assert body =~ "align:start\nWe thought about it for a while,\nbut decided to go ahead."
+    assert body =~ "00:04.000 --> 00:06.000\nStill here…"
+
+    assert {:ok, translated} = SubtitleDocument.parse(body)
+
+    assert {:ok, edited} =
+             SubtitleDocument.render(translated, %{"1" => text, "2" => "Still,\nhere"})
+
+    assert edited =~ text
+    assert edited =~ "Still,\nhere"
+  end
+
+  test "splits long translations within the source window and retains WebVTT settings" do
+    assert {:ok, document} =
+             SubtitleDocument.parse(String.replace(@vtt, "00:04.000", "00:01.100"))
+
+    text =
+      String.duplicate("This is a longer translation, with <tags> & more words. ", 3)
+      |> String.trim()
+
+    assert {:ok, body} =
+             SubtitleDocument.render_translation(document, %{"1" => text, "2" => "[Music]"})
+
+    assert body =~ "NOTE Keep this"
+    assert body =~ "&lt;tags&gt; &amp;"
+    assert length(Regex.scan(~r/^intro$/m, body)) == 1
+    assert :ok = SubtitleDocument.validate_upload(body)
+    assert {:ok, result, _} = SubtitleDocument.parse_editor_vtt(body, 6.0, :subtitle)
+    [first, sound | rest] = SubtitleDocument.cues(result)
+    parts = [first | rest]
+    assert sound.text == "[Music]"
+    assert length(parts) > 1
+    assert hd(parts).start_seconds == 1.0
+    assert List.last(parts).end_seconds == 3.0
+    assert Enum.flat_map(parts, &String.split(&1.text)) == String.split(text)
+
+    for part <- parts do
+      assert part.prefix =~ "align:start"
+      lines = String.split(part.text, "\n")
+      assert length(lines) <= 2
+      assert Enum.all?(lines, &(String.length(&1) <= 42))
+    end
+  end
+
   test "unchanged cue markup survives a round trip" do
     assert {:ok, document} = SubtitleDocument.parse(@vtt)
     assert {:ok, @vtt} = SubtitleDocument.render(document, SubtitleDocument.texts(document))

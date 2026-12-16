@@ -212,6 +212,24 @@ defmodule MaveCore.Transcription.SubtitleDocument do
   def texts(document), do: Map.new(cues(document), &{&1.id, &1.text})
 
   def render(document, texts) when is_map(texts) do
+    render(document, texts, fn blocks -> Enum.map(blocks, &render_block(&1, texts)) end)
+  end
+
+  def render_translation(document, texts) when is_map(texts) do
+    render(document, texts, fn blocks ->
+      # A sound caption can start between two parts of a translated dialogue cue.
+      blocks
+      |> Enum.flat_map_reduce(0.0, fn
+        %{text: _} = block, _ -> {translated_parts(block, texts), block.start_seconds}
+        block, start -> {[{start, block.raw}], start}
+      end)
+      |> elem(0)
+      |> Enum.sort_by(&elem(&1, 0))
+      |> Enum.map(&elem(&1, 1))
+    end)
+  end
+
+  defp render(document, texts, renderer) do
     originals = texts(document)
 
     if Map.keys(texts) |> Enum.sort() == Enum.sort(Map.keys(originals)) and
@@ -219,11 +237,33 @@ defmodule MaveCore.Transcription.SubtitleDocument do
            is_binary(text) and String.valid?(text) and String.trim(text) != "" and
              byte_size(text) <= 20_000
          end) do
-      blocks = Enum.map(document.blocks, &render_block(&1, texts))
+      blocks = renderer.(document.blocks)
       {:ok, Enum.join([document.header | blocks], "\n\n") <> "\n"}
     else
       {:error, :invalid_text}
     end
+  end
+
+  defp translated_parts(block, texts) do
+    text = Map.fetch!(texts, block.id)
+
+    case SubtitleCues.split_text(text, block.start_seconds, block.end_seconds) do
+      [cue] ->
+        [{cue.start, render_block(block, %{block.id => cue.text})}]
+
+      cues ->
+        render_split_cues(block, cues)
+    end
+  end
+
+  defp render_split_cues(block, cues) do
+    # Only the first part inherits the identifier. Keep settings on every part.
+    timing = block.prefix |> String.split("\n") |> List.last()
+
+    Enum.map(cues, fn cue ->
+      prefix = if cue.start == block.start_seconds, do: block.prefix, else: timing
+      {cue.start, retime(prefix, cue) <> "\n" <> escape_text(cue.text)}
+    end)
   end
 
   def windows(document, moments, duration) do
@@ -338,15 +378,16 @@ defmodule MaveCore.Transcription.SubtitleDocument do
     if window.start == source.start_seconds and window.end == source.end_seconds do
       block
     else
-      prefix =
-        Regex.replace(
-          ~r/^\d[\d:.]*[ \t]+-->[ \t]+[\d:.]+/m,
-          source.prefix,
-          timestamp(window.start) <> " --> " <> timestamp(window.end)
-        )
-
-      prefix <> String.replace_prefix(block, source.prefix, "")
+      retime(source.prefix, window) <> String.replace_prefix(block, source.prefix, "")
     end
+  end
+
+  defp retime(prefix, window) do
+    Regex.replace(
+      ~r/^\d[\d:.]*[ \t]+-->[ \t]+[\d:.]+/m,
+      prefix,
+      timestamp(window.start) <> " --> " <> timestamp(window.end)
+    )
   end
 
   defp timestamp(seconds) do
