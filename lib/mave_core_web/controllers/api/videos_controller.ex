@@ -22,9 +22,7 @@ defmodule MaveCoreWeb.Api.VideosController do
           show_collections: params["show_collections"] == "true"
         ]
 
-        data =
-          PublicApi.list_videos(space, opts)
-          |> Enum.map(&serialize_embed(space, &1))
+        data = PublicApi.list_item_responses(space, PublicApi.list_videos(space, opts))
 
         response =
           data
@@ -140,11 +138,6 @@ defmodule MaveCoreWeb.Api.VideosController do
         |> json(%{error: "This video embed does not seem to be part of your space."})
     end
   end
-
-  defp serialize_embed(space, %Embeds.Embed{type: :collection} = embed),
-    do: PublicApi.collection_response(space, embed)
-
-  defp serialize_embed(space, %Embeds.Embed{} = embed), do: PublicApi.video_response(space, embed)
 
   defp maybe_put_visibility_response_status(conn, %{"visibility" => _}, embed),
     do: put_visibility_response_status(conn, embed)
