@@ -418,13 +418,26 @@ defmodule MaveCore.Spaces do
 
   def valid_secret?(_key, _secret), do: false
 
+  # Every authenticated API request marks its key as used. Within this window
+  # the stored time is recent enough, so the request skips the write.
+  @last_used_resolution_seconds 60
+
   def update_last_used(%Key{} = key) do
-    key
-    |> Key.update_changeset(%{
-      last_used_at: DateTime.utc_now() |> DateTime.truncate(:microsecond)
-    })
-    |> Repo.update()
+    now = DateTime.utc_now() |> DateTime.truncate(:microsecond)
+
+    if recently_used?(key.last_used_at, now) do
+      {:ok, key}
+    else
+      key
+      |> Key.update_changeset(%{last_used_at: now})
+      |> Repo.update()
+    end
   end
+
+  defp recently_used?(%DateTime{} = last_used_at, now),
+    do: DateTime.diff(now, last_used_at) < @last_used_resolution_seconds
+
+  defp recently_used?(_last_used_at, _now), do: false
 
   def authenticate_api_key(key_id, secret)
       when is_binary(key_id) and is_binary(secret) do
