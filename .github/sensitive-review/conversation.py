@@ -4,6 +4,7 @@ import re
 
 MARKER = re.compile(r"<!-- sensitive-review:(\d+):([a-f0-9]{24}) -->")
 LIMIT = 62000
+WAIT = "Allow a few seconds for the check to turn green."
 
 
 def is_bot(comment):
@@ -27,7 +28,7 @@ def files_by_category(groups):
     return "\n\n".join(sections)
 
 
-def render(number, sha, check_id, nonce, files, state):
+def render(number, sha, check_id, nonce, files, state, login=None):
     marker = f"<!-- sensitive-review:{check_id}:{nonce} -->"
     title = f"### Sensitive changes · #{number} · `{sha[:12]}`"
     if state == "failure":
@@ -35,10 +36,14 @@ def render(number, sha, check_id, nonce, files, state):
     if not files:
         return f"{marker}\n{title}\n\nNo sensitive changes detected on this revision."
     if state == "success":
-        decision = "**Confirmed by the designated reviewer.**"
+        reviewer = f"@{login}" if login else "the designated reviewer"
+        decision = f"**Confirmed by {reviewer}.**"
+    elif state == "processing":
+        decision = ("**Processing confirmation…** Wait for the check to turn green.\n\n"
+                    f"If it stays pending, post a new comment with `/confirm-sensitive {sha}`.")
     else:
         decision = (f"- [ ] I confirm all changes listed above for `{sha[:12]}`.\n\n"
-                    "Only the designated reviewer can confirm. Wait for the check to turn green.\n\n"
+                    f"Only the designated reviewer can confirm. {WAIT}\n\n"
                     "<details><summary>Can't use the checkbox?</summary>\n\n"
                     "Post this as a new comment on this PR:\n\n"
                     f"```text\n/confirm-sensitive {sha}\n```\n\n</details>")
@@ -63,6 +68,10 @@ def confirmed(payload, reviewer, number, sha, expected, live, attempt):
         return False
     before = payload.get("changes", {}).get("body", {}).get("from", "")
     after = comment["body"].replace("\r\n", "\n")
+    # Previously posted prompts must remain usable without rewriting open PRs.
+    before = before.replace("\r\n", "\n")
+    legacy = "Wait for the check to turn green.".join(expected.rsplit(WAIT, 1))
+    if before == legacy:
+        expected = before
     checked = "\n- [x] I confirm ".join(expected.rsplit("\n- [ ] I confirm ", 1))
-    return (before.replace("\r\n", "\n") == expected and checked != expected
-            and after == checked)
+    return before == expected and checked != expected and after == checked

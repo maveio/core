@@ -7,8 +7,9 @@ paths per category. One confirmation covers all categories on the current
 head commit. A new head needs a fresh check, even for an unrelated edit.
 
 Review the diff and tick the box in the **Sensitive changes** comment on the
-PR's Conversation tab. Wait for the check to turn green. Alternatively, post
-the exact `/confirm-sensitive <full SHA>` command as a new PR comment.
+PR's Conversation tab. Allow a few seconds for the confirmation job to start.
+The comment shows progress and the result. The App check must turn green.
+If the check stays pending, post the exact `/confirm-sensitive <full SHA>` command as a new PR comment.
 
 Only the configured numeric user ID can confirm, including on their own PRs.
 Only an edit that ticks the original box on the current bot comment counts.

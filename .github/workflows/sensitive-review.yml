@@ -23,11 +23,8 @@ jobs:
     if: >-
       vars.SENSITIVE_REVIEW_ENABLED == 'true' &&
       github.ref == 'refs/heads/main' &&
-      (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'pull_request') &&
-      (github.event_name != 'issue_comment' || (github.event.issue.pull_request &&
-      ((github.event.action == 'created' && startsWith(github.event.comment.body, '/confirm-sensitive ')) ||
-      (github.event.action == 'edited' && github.event.comment.user.login == 'github-actions[bot]' &&
-      startsWith(github.event.changes.body.from, '<!-- sensitive-review:')))))
+      github.event_name != 'issue_comment' &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'pull_request')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -64,13 +61,15 @@ jobs:
       cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    permissions:
+    env:
+      PR_NUMBER: ${{ matrix.number }}
+    permissions: &inspect_permissions
       contents: read
       pull-requests: write
-    environment:
+    environment: &review_environment
       name: sensitive-review
       deployment: false
-    steps:
+    steps: &inspect_steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: refs/heads/main
@@ -89,5 +88,23 @@ jobs:
           WORKFLOW_TOKEN: ${{ github.token }}
           APP_ID: ${{ vars.REVIEW_APP_ID }}
           REVIEWER_ID: ${{ vars.SENSITIVE_REVIEWER_ID }}
-          PR_NUMBER: ${{ matrix.number }}
         run: python3 -B .github/sensitive-review/review.py
+
+  confirm:
+    if: >-
+      vars.SENSITIVE_REVIEW_ENABLED == 'true' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+      ((github.event.action == 'created' && startsWith(github.event.comment.body, '/confirm-sensitive ')) ||
+      (github.event.action == 'edited' && github.event.comment.user.login == 'github-actions[bot]' &&
+      startsWith(github.event.changes.body.from, '<!-- sensitive-review:')))
+    concurrency:
+      group: sensitive-review-pr-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      PR_NUMBER: ${{ github.event.issue.number }}
+    permissions: *inspect_permissions
+    environment: *review_environment
+    steps: *inspect_steps

@@ -9,7 +9,7 @@ from policy import API, ENCODING, MANIFEST
 SHA = "a" * 40
 PR = dict(state="open", base=dict(ref="main", sha="b" * 40), head=dict(sha=SHA))
 BOT = dict(type="Bot", id=41898282, login="github-actions[bot]")
-USER = dict(type="User", id=42)
+USER = dict(type="User", id=42, login="reviewer")
 COMMENT = dict(action="created", sender=USER, issue=dict(number=7, pull_request={}),
                comment=dict(user=USER, body="/confirm-sensitive " + SHA))
 
@@ -72,6 +72,7 @@ class ReviewFlow(unittest.TestCase):
         self.checks = {}
         self.comments = {}
         self.writes = []
+        self.updates = []
         self.attempt = patch.dict("os.environ", GITHUB_RUN_ATTEMPT="1")
         self.attempt.start()
         self.addCleanup(self.attempt.stop)
@@ -104,6 +105,8 @@ class ReviewFlow(unittest.TestCase):
             self.comments[cid] = dict(id=cid, user=BOT, updated_at="first", **body)
         elif path.startswith("issues/comments/"):
             cid = int(path.split("/")[-1])
+            if body:
+                self.updates.append((body["body"], self.checks[100]["conclusion"]))
             self.comments[cid] = dict(self.comments[cid], **(body or {}))
         else:
             self.fail(path)
@@ -140,6 +143,74 @@ class ReviewFlow(unittest.TestCase):
         self.assertIn("c" * 40, self.comments[501]["body"])
         self.assertIn("- [ ]", self.comments[501]["body"])
 
+    def test_progress_and_reviewer_for_current_and_original_prompt(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                self.run_event()
+                body = self.comments[501]["body"]
+                self.assertIn("seconds", body)
+                if legacy:
+                    self.comments[501]["body"] = body.replace(
+                        conversation.WAIT, "Wait for the check to turn green.")
+                self.run_event(self.tick())
+                self.assertIn("Processing confirmation…", self.updates[-2][0])
+                self.assertEqual("action_required", self.updates[-2][1])
+                self.assertIn("Confirmed by @reviewer", self.updates[-1][0])
+                self.assertEqual("success", self.updates[-1][1])
+                self.checks.clear()
+                self.comments.clear()
+
+    def test_failed_check_write_restores_prompt_and_allows_fresh_click(self):
+        self.run_event()
+        event = self.tick()
+        with patch.object(review, "save_check", side_effect=RuntimeError):
+            with self.assertRaises(RuntimeError):
+                self.run_event(event)
+        self.pending()
+        self.run_event(event)
+        self.pending()
+        self.run_event(self.tick())
+        self.assertEqual("success", self.checks[100]["conclusion"])
+
+    def test_lost_response_after_success_recovers_the_confirmed_comment(self):
+        for endpoint in ("check-runs/100", "issues/comments/501"):
+            self.run_event()
+
+            def lost_response(path, body=None, *args, **kwargs):
+                result = self.api(path, body, *args, **kwargs)
+                if (path == endpoint and body and self.checks[100]["conclusion"] == "success"
+                        and not lost_response.failed):
+                    lost_response.failed = True
+                    raise RuntimeError("Lost response")
+                return result
+
+            lost_response.failed = False
+            with patch.object(review, "api", side_effect=lost_response):
+                self.run_event(self.tick())
+            self.assertTrue(lost_response.failed)
+            self.assertIn("Confirmed by @reviewer", self.comments[501]["body"])
+            self.checks.clear()
+            self.comments.clear()
+
+    def test_head_or_comment_change_while_processing_fails_closed(self):
+        self.run_event()
+        for change in ("head", "comment"):
+            def race(*args, **kwargs):
+                result = self.api(*args, **kwargs)
+                if len(args) == 3 and "Processing confirmation…" in args[1].get("body", ""):
+                    if change == "head":
+                        self.pr = dict(PR, head=dict(sha="c" * 40))
+                    else:
+                        self.comments[501] = dict(result, body="edited")
+                return result
+
+            with patch.object(review, "api", side_effect=race), self.assertRaises(ValueError):
+                self.run_event(self.tick())
+            self.assertEqual("action_required", self.checks[100]["conclusion"])
+            self.pr = PR
+            self.run_event()
+            self.pending()
+
     def test_plain_pr_creates_no_comment_and_retires_old_prompt(self):
         self.groups = {}
         self.run_event()
@@ -169,6 +240,7 @@ class ReviewFlow(unittest.TestCase):
     def test_manual_edit_other_user_replay_and_rerun(self):
         self.run_event()
         self.run_event(self.tick(dict(USER, id=55)))
+        self.assertFalse(any("Processing" in body for body, _ in self.updates))
         self.pending()
         event = self.tick()
         self.comments[501] = dict(event["comment"], body=event["comment"]["body"] + " extra")
@@ -211,9 +283,19 @@ class ReviewFlow(unittest.TestCase):
             self.comments[902] = cmd
             self.run_event(dict(COMMENT, comment=cmd))
             if text == COMMENT["comment"]["body"]:
+                self.assertIn("Processing confirmation…", self.updates[-2][0])
                 self.assertEqual("success", self.checks[100]["conclusion"])
             else:
                 self.pending()
+
+    def test_command_still_works_if_the_prompt_was_deleted(self):
+        self.run_event()
+        self.comments.clear()
+        cmd = dict(COMMENT["comment"], id=902, updated_at="now")
+        self.comments[902] = cmd
+        self.run_event(dict(COMMENT, comment=cmd))
+        self.assertEqual("success", self.checks[100]["conclusion"])
+        self.assertIn("Confirmed by", self.comments[502]["body"])
 
     def test_backfill_preserves_legacy_success(self):
         self.run_event()
