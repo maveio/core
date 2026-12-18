@@ -109,6 +109,8 @@ jobs:
         with:
           otp-version: "29.1.1"
           elixir-version: "1.20.4"
+      - name: Check migration versions
+        run: elixir scripts/check_migration_versions.exs
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: "24.21.0"
