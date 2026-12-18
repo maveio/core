@@ -109,8 +109,8 @@ defmodule MaveCoreWeb.UserLiveAuth do
 
   defp mount_authenticated(params, session, socket) do
     with user_token when is_binary(user_token) <- session["user_token"],
-         %{} = user <- Accounts.get_user_by_session_token(user_token),
-         {:ok, user_with_space} <- Accounts.ensure_default_space(user) do
+         %{} = user <- session_user(socket, user_token),
+         {:ok, user_with_space} <- user_with_default_space(user) do
       user_with_space
       |> maybe_set_space_from_param(params["space_id"])
       |> mount_authenticated_space(socket)
@@ -119,6 +119,20 @@ defmodule MaveCoreWeb.UserLiveAuth do
         {:halt, redirect(socket, to: ~p"/login")}
     end
   end
+
+  # The disconnected render reuses the user that the router already resolved
+  # for this request; the connected mount resolves it from the session token.
+  defp session_user(socket, user_token) do
+    socket
+    |> assign_new(:current_user, fn -> Accounts.get_user_by_session_token(user_token) end)
+    |> then(& &1.assigns.current_user)
+  end
+
+  # Resolving a session token already verified and loaded the current space.
+  defp user_with_default_space(%{current_space_membership: %{space: %Space{}}} = user),
+    do: {:ok, user}
+
+  defp user_with_default_space(user), do: Accounts.ensure_default_space(user)
 
   defp mount_authenticated_space(user_with_space, socket) do
     case current_space(user_with_space) do
