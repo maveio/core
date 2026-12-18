@@ -6,23 +6,28 @@ It also protects its own rules and workflow access. The check lists matching
 paths per category. One confirmation covers all categories on the current
 head commit. A new head needs a fresh check, even for an unrelated edit.
 
-Review the diff, then use **Confirm changes** in the App's check. If GitHub
-does not deliver the button event, post the exact `/confirm-sensitive <full SHA>`
-command shown there as a new PR comment. Only the configured numeric user ID
-can confirm, including on their own pull requests. Editing comments or
-rerunning the workflow cannot grant approval.
+Review the diff and tick the box in the **Sensitive changes** comment on the
+PR's Conversation tab. Wait for the check to turn green. Alternatively, post
+the exact `/confirm-sensitive <full SHA>` command as a new PR comment.
+
+Only the configured numeric user ID can confirm, including on their own PRs.
+Only an edit that ticks the original box on the current bot comment counts.
+The workflow checks the sender, previous text, live comment, revision and
+App check. A checked box alone or a rerun never authorizes a merge.
 
 ## Maintainer setup
 
 1. Use a dedicated GitHub App installed solely on this repository. Grant
    pull requests read and checks write, with no webhook or hosting required.
+   The workflow token writes PR comments. Only the App writes required checks.
 2. Protect main. Restrict the `sensitive-review` environment to the **branch**
    `main` only. Set the environment secret `REVIEW_APP_PRIVATE_KEY` and
    environment variables `REVIEW_APP_CLIENT_ID`, `REVIEW_APP_ID` and
    `SENSITIVE_REVIEWER_ID`. Never expose the key as a repository secret.
 3. Set the repository variable `SENSITIVE_REVIEW_ENABLED=true`. Run
    **Check sensitive changes** on main with the number blank. Verify every
-   open PR targeting main received a check from this App. Only then require
+   open PR targeting main received a check from this App. A refresh also
+   adds or repairs the comment on pending sensitive PRs. Only then require
    **Sensitive changes** from this specific App in the rules for main.
    Remove the requirement before disabling the workflow.
 4. For skipped CI or changes of base, run the workflow with the PR number

@@ -1,12 +1,14 @@
 import unittest
 from unittest.mock import patch
 
+import conversation
 import review
 from policy import API, ENCODING, MANIFEST
 
 
 SHA = "a" * 40
 PR = dict(state="open", base=dict(ref="main", sha="b" * 40), head=dict(sha=SHA))
+BOT = dict(type="Bot", id=41898282, login="github-actions[bot]")
 USER = dict(type="User", id=42)
 COMMENT = dict(action="created", sender=USER, issue=dict(number=7, pull_request={}),
                comment=dict(user=USER, body="/confirm-sensitive " + SHA))
@@ -37,7 +39,7 @@ class Detection(unittest.TestCase):
     def test_ordinary_change(self):
         for path in ["README.md", "assets/css/app.css", "lib/dashboard/home.ex"]:
             self.assertFalse(review.classify(path, "def title, do: 'Hello'"))
-        self.assertEqual("success", review.report(7, SHA, {})["conclusion"])
+        self.assertEqual("success", review.report(7, SHA, "")["conclusion"])
 
     def test_indirect_signals(self):
         self.assertIn(API, review.classify("lib/helper.ex", "json(conn, data)"))
@@ -54,61 +56,232 @@ class Detection(unittest.TestCase):
 
     def test_single_summary_and_untrusted_filename(self):
         path = "line\n```<img>\u202e"
-        body = review.report(7, SHA, {API: [path], MANIFEST: ["file"]})
+        body = review.report(7, SHA, conversation.files_by_category({API: [path], MANIFEST: ["file"]}))
         self.assertEqual("action_required", body["conclusion"])
-        self.assertEqual(1, len(body["actions"]))
+        self.assertEqual(0, len(body["actions"]))
         self.assertIn(API, body["output"]["summary"])
         self.assertIn(MANIFEST, body["output"]["summary"])
         self.assertNotIn(path, body["output"]["summary"])
-        self.assertEqual("failure", review.report(7, SHA, {API: ["x"] * 17000})["conclusion"])
+        self.assertEqual("failure", review.report(7, SHA, "x" * 64000)["conclusion"])
 
 
-class Confirmation(unittest.TestCase):
-    pending = dict(id=45, conclusion="action_required")
+class ReviewFlow(unittest.TestCase):
+    def setUp(self):
+        self.pr = PR
+        self.groups = {"Migrations": ["example.exs"]}
+        self.checks = {}
+        self.comments = {}
+        self.writes = []
+        self.attempt = patch.dict("os.environ", GITHUB_RUN_ATTEMPT="1")
+        self.attempt.start()
+        self.addCleanup(self.attempt.stop)
+        for name, fn in (("api", self.api), ("inspect_revision", lambda *_: self.groups)):
+            mock = patch.object(review, name, side_effect=fn)
+            mock.start()
+            self.addCleanup(mock.stop)
 
-    def test_button_is_bound_to_sender_and_existing_run(self):
-        event = dict(sender=USER, action="requested_action", check_run=dict(id=45),
-                     requested_action=dict(identifier=review.ACTION))
-        for reviewer, check, expected in [("42", self.pending, True), ("9", self.pending, False),
-                                          ("42", dict(self.pending, id=1), False), ("42", None, False)]:
-            self.assertEqual(expected, review.confirmation("check_run", event, reviewer, 7, SHA, check))
+    def api(self, path, body=None, method="GET", *, workflow=False):
+        if body is not None:
+            self.writes.append((path, method))
+        if path == "pulls/7":
+            return self.pr
+        if path.startswith("commits/"):
+            return {"check_runs": [c for c in self.checks.values() if c["head_sha"] in path]}
+        if path.startswith("check-runs"):
+            self.assertFalse(workflow)
+            if method == "POST":
+                cid = 100 + len(self.checks)
+                self.checks[cid] = dict(body, id=cid, app={"id": 10})
+            else:
+                cid = int(path.split("/")[-1])
+                self.checks[cid] = dict(self.checks[cid], **(body or {}))
+            return self.checks[cid]
+        self.assertTrue(workflow)
+        if path.startswith("issues/7/comments?"):
+            return list(self.comments.values())
+        if path == "issues/7/comments" and method == "POST":
+            cid = 501 + len(self.comments)
+            self.comments[cid] = dict(id=cid, user=BOT, updated_at="first", **body)
+        elif path.startswith("issues/comments/"):
+            cid = int(path.split("/")[-1])
+            self.comments[cid] = dict(self.comments[cid], **(body or {}))
+        else:
+            self.fail(path)
+        return self.comments[cid]
 
-    def test_exact_fresh_comment_only(self):
-        for event, sha, expected in [(COMMENT, SHA, True), (COMMENT, "c" * 40, False),
-                                     (dict(COMMENT, action="edited"), SHA, False),
-                                     (dict(COMMENT, sender=dict(USER, id=0)), SHA, False),
-                                     (dict(COMMENT, sender=dict(USER, type="Bot")), SHA, False)]:
-            self.assertEqual(expected, review.confirmation("issue_comment", event, "42", 7, sha, self.pending))
+    def run_event(self, event=None):
+        review.review(7, "issue_comment" if event else "workflow_dispatch", event or {}, "10", "42")
+
+    def tick(self, sender=USER, cid=501):
+        item = self.comments[cid]
+        self.comments[cid] = dict(item, updated_at="later", body=item["body"].replace("- [ ]", "- [x]"))
+        return dict(COMMENT, sender=sender, action="edited", comment=self.comments[cid],
+                    changes={"body": {"from": item["body"]}})
+
+    def pending(self):
+        self.assertEqual(self.checks[100]["conclusion"], "action_required")
+        self.assertIn("- [ ] I confirm", self.comments[501]["body"])
+
+    def test_create_confirm_refresh_and_new_head(self):
+        self.run_event()
+        self.pending()
+        self.assertEqual([], self.checks[100]["actions"])
+        self.assertIn("Conversation", self.checks[100]["output"]["title"])
+        self.run_event(self.tick())
+        self.assertEqual("success", self.checks[100]["conclusion"])
+        self.assertIn("Confirmed by", self.comments[501]["body"])
+        self.writes.clear()
+        self.run_event()
+        self.assertEqual([], self.writes)
+        self.pr = dict(PR, head=dict(sha="c" * 40))
+        self.run_event()
+        self.assertEqual("action_required", self.checks[101]["conclusion"])
+        self.assertEqual([501], list(self.comments))
+        self.assertIn("c" * 40, self.comments[501]["body"])
+        self.assertIn("- [ ]", self.comments[501]["body"])
+
+    def test_plain_pr_creates_no_comment_and_retires_old_prompt(self):
+        self.groups = {}
+        self.run_event()
+        self.assertEqual("success", self.checks[100]["conclusion"])
+        self.assertEqual({}, self.comments)
+        self.groups = {API: ["file"]}
+        self.run_event()
+        self.pending()
+        self.groups = {}
+        self.run_event()
+        self.assertIn("No sensitive changes", self.comments[501]["body"])
+
+    def test_old_check_and_changed_scope(self):
+        self.run_event()
+        old = self.tick()
+        self.groups = {API: ["file"]}
+        self.run_event(old)
+        self.assertEqual("action_required", self.checks[100]["conclusion"])
+        self.run_event()
+        self.run_event(old)
+        self.pending()
+        self.pr = dict(PR, head=dict(sha="c" * 40))
+        self.run_event()
+        self.run_event(old)
+        self.assertEqual("action_required", self.checks[101]["conclusion"])
+
+    def test_manual_edit_other_user_replay_and_rerun(self):
+        self.run_event()
+        self.run_event(self.tick(dict(USER, id=55)))
+        self.pending()
+        event = self.tick()
+        self.comments[501] = dict(event["comment"], body=event["comment"]["body"] + " extra")
+        self.run_event(dict(event, comment=self.comments[501]))
+        self.pending()
+        self.run_event(event)
+        self.pending()
+        with patch.dict("os.environ", GITHUB_RUN_ATTEMPT="2"):
+            self.run_event(self.tick())
+        self.pending()
+
+    def test_forged_comment_wrong_id_and_missing_before(self):
+        self.run_event()
+        for author in [USER, BOT]:
+            self.comments[999] = dict(self.comments[501], id=999, user=author)
+            self.run_event(self.tick(cid=999))
+            self.pending()
+        self.run_event(dict(self.tick(), changes={}))
+        self.pending()
+
+    def test_missing_comment_and_failed_binding_recover_without_approval(self):
+        self.run_event()
+        self.checks[100]["external_id"] = self.checks[100]["external_id"].replace(":501:", ":0:")
+        self.run_event()
+        self.assertEqual([501], list(self.comments))
+        self.comments.clear()
+        self.run_event()
+        self.pending()
+
+    def test_existing_unlinked_check_backfill_and_exact_command(self):
+        self.run_event()
+        legacy = self.checks[100]
+        legacy["external_id"] = legacy["external_id"].rsplit(":", 2)[0]
+        self.comments.clear()
+        self.run_event()
+        self.pending()
+        for text in ["/confirm-sensitive " + "c" * 40, "/confirm-sensitive " + SHA + " extra",
+                     "/confirm-sensitive " + SHA]:
+            cmd = dict(COMMENT["comment"], body=text, id=902, updated_at="now")
+            self.comments[902] = cmd
+            self.run_event(dict(COMMENT, comment=cmd))
+            if text == COMMENT["comment"]["body"]:
+                self.assertEqual("success", self.checks[100]["conclusion"])
+            else:
+                self.pending()
+
+    def test_backfill_preserves_legacy_success(self):
+        self.run_event()
+        check = self.checks[100]
+        check.update(conclusion="success", external_id=check["external_id"].rsplit(":", 2)[0])
+        self.comments.clear()
+        self.writes.clear()
+        self.run_event()
+        self.assertEqual([], self.writes)
+
+    def test_only_exact_transition_on_live_comment(self):
+        self.run_event()
+        event = self.tick()
+        expected = event["changes"]["body"]["from"]
+        for invalid in [dict(event, issue=dict(number=8, pull_request={})),
+                        dict(event, sender=dict(USER, type="Bot")),
+                        dict(event, changes={"body": {"from": "other"}}),
+                        dict(event, comment=dict(event["comment"], user=USER)),
+                        dict(event, comment=dict(event["comment"], updated_at="old"))]:
+            self.assertFalse(conversation.confirmed(invalid, "42", 7, SHA, expected, self.comments[501], "1"))
+
+    def test_refresh_never_confirms_an_existing_tick(self):
+        self.run_event()
+        self.tick()
+        self.run_event()
+        self.pending()
+
+    def test_replay_after_head_change_and_foreign_action(self):
+        self.run_event()
+        old = self.tick()
+        self.pr = dict(PR, head=dict(sha="c" * 40))
+        self.run_event()
+        self.run_event(old)
+        self.assertEqual("action_required", self.checks[101]["conclusion"])
+        self.assertIn("- [ ]", self.comments[501]["body"])
+
+    def test_large_review_cannot_be_approved(self):
+        self.groups = {API: ["x" * 512] * 130}
+        self.run_event()
+        self.assertEqual("failure", self.checks[100]["conclusion"])
+        self.assertNotIn("- [ ]", self.comments[501]["body"])
+
+    def test_event_selection_and_schedule_repair(self):
+        pr = dict(PR, number=7)
+        with patch.object(review, "pages", return_value=[pr]), patch.object(review, "existing") as check:
+            check.return_value = None
+            self.assertEqual([7], review.targets("schedule", {}, "10"))
+            check.return_value = dict(external_id=f"7:{SHA}:" + "d" * 64, conclusion="action_required")
+            self.assertEqual([7], review.targets("schedule", {}, "10"))
+            check.return_value["external_id"] += ":501:" + "e" * 24
+            self.assertEqual([], review.targets("schedule", {}, "10"))
+            self.assertEqual([7], review.targets("workflow_dispatch", dict(inputs={}), "10"))
+            self.assertEqual([], review.targets("workflow_run", dict(workflow_run=dict(head_sha="other")), "10"))
+
+    def test_changed_revision_during_inspection_stops_writes(self):
+        with patch.object(review, "revision", side_effect=[("b" * 40, SHA), ("c" * 40, SHA)]):
+            with self.assertRaises(ValueError):
+                self.run_event()
+        self.assertEqual([], self.writes)
 
     def test_stacked_pr_waits_for_main(self):
-        self.assertIsNone(review.revision(dict(PR, base=dict(ref="feature"))))
-        self.assertEqual(("b" * 40, SHA), review.revision(PR))
+        self.pr = dict(PR, base=dict(ref="feature"))
+        self.run_event()
+        self.assertEqual([], self.writes)
 
     def test_same_name_from_wrong_app_ignored(self):
         with patch.object(review, "pages", return_value=[dict(name=review.NAME, app=dict(id=20))]):
             self.assertIsNone(review.existing(SHA, "10"))
-
-    @patch.dict("os.environ", READ_TOKEN="fixture")
-    @patch("review.subprocess.run")
-    @patch("review.git", return_value=SHA.encode())
-    @patch("review.inspect", return_value={"Migrations": ["example"]})
-    @patch("review.existing")
-    @patch("review.api")
-    def test_fresh_inspection_required(self, api, existing, inspect, git, run):
-        api.return_value = PR
-        existing.return_value = None
-        review.review(7, "workflow_run", {}, "10", "42")
-        body = api.call_args.args[1]
-        self.assertEqual("action_required", body["conclusion"])
-        existing.return_value = dict(self.pending, external_id=body["external_id"])
-        review.review(7, "issue_comment", COMMENT, "10", "42")
-        self.assertEqual("success", api.call_args.args[1]["conclusion"])
-        inspect.return_value = {"Migrations": ["different"]}
-        review.review(7, "issue_comment", COMMENT, "10", "42")
-        self.assertEqual(("pulls/7",), api.call_args.args)
-        git.return_value = b"stale"
-        with self.assertRaises(ValueError):
-            review.review(7, "workflow_run", {}, "10", "42")
 
 
 if __name__ == "__main__":
