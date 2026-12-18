@@ -406,6 +406,41 @@ defmodule MaveCore.AccountsTest do
     assert recovered_user.current_space_membership.space.id != owner_space.id
   end
 
+  test "space access checks resolve direct and inherited spaces in one query" do
+    {:ok, user} =
+      Accounts.create_user("one-query-access-#{System.unique_integer([:positive])}@example.com")
+
+    space = user.current_space_membership.space
+
+    {:ok, stranger} =
+      Accounts.create_user("one-query-stranger-#{System.unique_integer([:positive])}@example.com")
+
+    other_space = stranger.current_space_membership.space
+    test_pid = self()
+    handler = "space-access-queries-#{System.unique_integer([:positive])}"
+
+    :telemetry.attach(
+      handler,
+      [:mave_core, :repo, :query],
+      fn _event, _measurements, _metadata, _config ->
+        if self() == test_pid, do: send(test_pid, :query)
+      end,
+      nil
+    )
+
+    try do
+      assert Accounts.can_access_space?(user, space)
+      assert_received :query
+      refute_received :query
+
+      refute Accounts.can_access_space?(user, other_space)
+      assert_received :query
+      refute_received :query
+    after
+      :telemetry.detach(handler)
+    end
+  end
+
   test "logout invalidates login token for throttling checks" do
     email = "core-auth-throttle-test@example.com"
     assert {:ok, user} = Accounts.create_user(email)
