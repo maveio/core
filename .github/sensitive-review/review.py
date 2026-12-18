@@ -143,6 +143,47 @@ def inspect_revision(number, base, head):
     return inspect(base, head)
 
 
+def finish_confirmation(number, current, check, comment, nonce, files, payload):
+    """Keep the App check blocked until the last revision and comment checks pass."""
+    head = current[1]
+    path = f"issues/comments/{comment['id']}"
+    args = number, head, check["id"], nonce, files
+    login = payload["sender"]["login"]
+    result = report(number, head, files, True)
+    if result["conclusion"] != "success":
+        raise ValueError("Invalid review scope")
+    result["output"]["title"] = f"Confirmed by @{login}"
+    progress = conversation.render(*args, "processing")
+    final = conversation.render(*args, "success", login)
+    try:
+        api(path, {"body": progress}, "PATCH", workflow=True)
+        if api(path, workflow=True)["body"] != progress:
+            raise ValueError("Review comment changed")
+        if payload["action"] == "created":
+            cmd = payload["comment"]
+            live = api(f"issues/comments/{cmd['id']}", workflow=True)
+            if (live["body"], live["updated_at"]) != (cmd["body"], cmd["updated_at"]):
+                raise ValueError("Confirmation command changed")
+        if revision(api(f"pulls/{number}")) != current:
+            raise ValueError("PR changed during confirmation")
+        save_check(check, head, result, check["external_id"])
+        api(path, {"body": final}, "PATCH", workflow=True)
+    except Exception:
+        # A failed request may already have reached GitHub. Recover the display
+        # from the App's decision without ever retrying an approval.
+        latest = api(f"check-runs/{check['id']}")
+        if latest["external_id"] != check["external_id"]:
+            raise
+        body = api(path, workflow=True)["body"]
+        if latest["conclusion"] == "success":
+            if body != final:
+                api(path, {"body": final}, "PATCH", workflow=True)
+            return
+        if body == progress or body == comment["body"]:
+            api(path, {"body": conversation.render(*args, "action_required")}, "PATCH", workflow=True)
+        raise
+
+
 def review(number, event, payload, app, reviewer):
     endpoint = f"pulls/{number}"
     current = revision(api(endpoint))
@@ -157,28 +198,41 @@ def review(number, event, payload, app, reviewer):
     files = conversation.files_by_category(groups)
     same = check and identity in (previous, check["external_id"])
     approved = bool(same and check["conclusion"] == "success")
-    comments = {c["id"]: c for c in pages(f"issues/{number}/comments?sort=created", workflow=True)
-                if conversation.is_bot(c)}
-    comment = find_comment(number, app, comments, bound_id)
+    if event == "issue_comment" and payload["action"] == "edited" and bound_id:
+        comment = api(f"issues/comments/{bound_id}", workflow=True)
+        if not conversation.is_bot(comment) or comment["id"] != bound_id:
+            return
+    else:
+        comments = {c["id"]: c for c in pages(f"issues/{number}/comments?sort=created", workflow=True)
+                    if conversation.is_bot(c)}
+        comment = find_comment(number, app, comments, bound_id)
     if event == "issue_comment":
         if not same or check["conclusion"] != "action_required" or not groups:
             return
         expected = None
         if payload["action"] == "edited":
-            if not bound_id or payload["comment"]["id"] != bound_id or bound_id not in comments:
+            if not bound_id or payload["comment"]["id"] != bound_id:
                 return
             expected = conversation.render(number, head, check["id"], nonce, files, "action_required")
-            live = comments[bound_id]
+            live = comment
         else:
             live = api(f"issues/comments/{payload['comment']['id']}", workflow=True)
         approved = conversation.confirmed(payload, reviewer, number, head, expected, live,
                                            os.environ["GITHUB_RUN_ATTEMPT"])
+        if approved and bound_id and comment and comment["id"] == bound_id:
+            return finish_confirmation(number, current, check, comment, nonce, files, payload)
         if not approved and not expected:
             return
 
     if revision(api(endpoint)) != current:
         raise ValueError("PR changed during inspection")
     result = report(number, head, files, approved)
+    login = None
+    if approved and groups and check["conclusion"] == "success":
+        match = re.fullmatch(r"Confirmed by @([\w-]+)", check["output"]["title"])
+        if match:
+            login = match[1]
+            result["output"]["title"] = check["output"]["title"]
     if not groups and not comment:
         save_check(check, head, result, identity)
         return
@@ -190,7 +244,7 @@ def review(number, event, payload, app, reviewer):
         nonce = secrets.token_hex(12)
     # Anchor the identity before posting. A lost POST response is recoverable on refresh.
     check = save_check(check, head, result, f"{identity}:{linked}:{nonce}")
-    body = conversation.render(number, head, check["id"], nonce, files, result["conclusion"])
+    body = conversation.render(number, head, check["id"], nonce, files, result["conclusion"], login)
     if not comment:
         posted = api(f"issues/{number}/comments", {"body": body}, "POST", workflow=True)
         if not conversation.is_bot(posted) or posted["body"] != body:
@@ -201,8 +255,6 @@ def review(number, event, payload, app, reviewer):
 
 
 def targets(event, payload, app):
-    if event == "issue_comment":
-        return [payload["issue"]["number"]]
     if event == "workflow_dispatch" and payload["inputs"].get("number"):
         return [int(payload["inputs"]["number"])]
     sha = payload["workflow_run"]["head_sha"] if event == "workflow_run" else None
