@@ -6,7 +6,6 @@ defmodule MaveCore.Playback do
   """
   import Ecto.Query
 
-  alias MaveCore.Embeds
   alias MaveCore.Embeds.Embed
   alias MaveCore.PublicApi
   alias MaveCore.Repo
@@ -174,23 +173,29 @@ defmodule MaveCore.Playback do
   end
 
   def get_embed(identifier) when is_binary(identifier) and byte_size(identifier) == 15 do
-    with {:ok, %{space_hash: space_hash, embed_hash: embed_hash}} <-
-           MaveCore.EmbedId.split(identifier),
-         %Embed{type: :video} = embed <- Embeds.get_embed_by_hashes(space_hash, embed_hash) do
-      embed
-    else
-      _ -> nil
+    case MaveCore.EmbedId.split(identifier) do
+      {:ok, %{space_hash: space_hash, embed_hash: embed_hash}} ->
+        playback_embed(
+          dynamic([embed, space], space.hash == ^space_hash and embed.hash == ^embed_hash)
+        )
+
+      _error ->
+        nil
     end
   end
 
-  def get_embed(id) do
-    case Repo.get(Embed, id) do
-      %Embed{type: :video, deleted_at: nil} = embed ->
-        Embeds.get_embed_by_hashes(Repo.get!(Space, embed.space_id).hash, embed.hash)
+  def get_embed(id), do: playback_embed(dynamic([embed], embed.id == ^id))
 
-      _ ->
-        nil
-    end
+  # Media requests (playlists and every segment) only need the embed and its
+  # space. The manifest response preloads the remaining associations itself.
+  defp playback_embed(condition) do
+    from(embed in Embed,
+      join: space in assoc(embed, :space),
+      where: ^condition,
+      where: embed.type == :video and is_nil(embed.deleted_at),
+      preload: [space: space]
+    )
+    |> Repo.one()
   rescue
     Ecto.Query.CastError -> nil
   end
