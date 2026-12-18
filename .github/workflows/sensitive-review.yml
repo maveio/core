@@ -1,0 +1,58 @@
+name: Check sensitive changes
+
+on:
+  # Treat CI as a notification only. Never download artifacts or run its code.
+  workflow_run:
+    workflows: ["Security and tests"]
+    types: [requested]
+  check_run:
+    types: [requested_action]
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      number:
+        description: PR number (leave empty to refresh all open PRs targeting main)
+        type: string
+        required: false
+  # Catch retargeted PRs, missed notifications and CI skips.
+  schedule:
+    - cron: "27 */6 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    if: >-
+      vars.SENSITIVE_REVIEW_ENABLED == 'true' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'pull_request') &&
+      (github.event_name != 'check_run' || github.event.requested_action.identifier == 'confirm-sensitive') &&
+      (github.event_name != 'issue_comment' || (github.event.issue.pull_request &&
+      startsWith(github.event.comment.body, '/confirm-sensitive ')))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment:
+      name: sensitive-review
+      deployment: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+          persist-credentials: false
+      - id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc
+        with:
+          client-id: ${{ vars.REVIEW_APP_CLIENT_ID }}
+          private-key: ${{ secrets.REVIEW_APP_PRIVATE_KEY }}
+          permission-pull-requests: read
+          permission-checks: write
+      - name: Evaluate immutable revisions
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          READ_TOKEN: ${{ github.token }}
+          APP_ID: ${{ vars.REVIEW_APP_ID }}
+          REVIEWER_ID: ${{ vars.SENSITIVE_REVIEWER_ID }}
+        run: python3 -B .github/sensitive-review/review.py
