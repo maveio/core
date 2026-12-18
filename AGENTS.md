@@ -10,6 +10,11 @@ Public, self-hostable Phoenix/OTP application (`:mave_core`). Read
   local work. Do not create or amend commits unless the user requests it.
 - Deliver changes on a task branch through a pull request; never push directly
   to the default branch. Merging and releasing require separate authorization.
+- Check related open and stacked PRs before building.
+  Agree on one data model and rollout order. Check for migration conflicts.
+- Consolidate related migrations that ship together when safe. Keep phased
+  steps separate. Never rewrite migrations applied in shared environments.
+- Leave personal approval of sensitive changes to the designated human.
 - Before updating a pull request, fetch `origin` and rebase the task branch onto
   `origin/main` instead of merging `main` into it. Rebase only task-owned commits;
   preserve unrelated work and use a separate worktree if the checkout is dirty.
@@ -27,6 +32,8 @@ Public, self-hostable Phoenix/OTP application (`:mave_core`). Read
 ## Changes and validation
 
 - Prefer small, behavior-focused changes with deterministic tests near the code.
+- For fixes, run a focused regression test before and after the fix to see it
+  fail then pass. For features, also test failures and denied access.
 - Use contexts from `lib/mave_core` for domain work; controllers and LiveViews
   should not assemble cross-context database queries.
 - Preserve the distinction between `Embed` (placement), `Asset` (media identity)
@@ -58,9 +65,9 @@ A reader should understand the problem and the improvement within twenty seconds
   markers, and small before/after tables are welcome; avoid decorative noise,
   oversized headings, and long checklists. Remove empty or irrelevant sections.
   Routine PRs should usually fit in roughly 100–200 words, excluding media.
-- For visible UI or media changes, capture real before/after screenshots. Use a
-  short video or GIF when motion or interaction is the point. Label the states,
-  keep the viewport and example consistent, and inspect the media before posting.
+- Exercise visible interactions in a real browser. For visible changes,
+  capture comparable before/after screenshots or a short recording. Label
+  the states, use the same viewport and example, and inspect the result.
   Put the preview close to the summary so readers can see the improvement quickly.
 - Use synthetic examples and publicly shareable fixtures in previews. Check
   the entire frame, browser chrome, filenames, and audio for personal data,
@@ -69,15 +76,13 @@ A reader should understand the problem and the improvement within twenty seconds
   and inaccessible artifact links are not previews. Never substitute a mockup or
   generated illustration for evidence that the implementation works. If capture
   or attachment is unavailable, state that limitation rather than claiming proof.
-- For changes without a visual result, use the smallest helpful example: an API
-  request/response, a reproduction, or a before/after behavior table. Do not force
-  screenshots onto dependency updates or invisible backend changes.
+- Backend or dependency changes with no visible effect need no screenshots.
+  Use a short reproduction or API example when helpful.
 - Let GitHub's Checks tab report routine CI results. Do not repeat its test
   counts, command lists, or "CI passed" checklist in the PR body, and do not rerun
   the same suites locally just to write that section.
-- First verify that CI covers the changed code and the relevant revision and
-  dependencies. Focused local tests remain useful during implementation, for
-  debugging, or for gaps such as visual behavior, real codecs, and performance.
+- Check the result against the original request. Verify the code and
+  dependency revisions CI actually covered and disclose untested scenarios.
 - Add an optional additional-checks section only for evidence beyond routine CI:
   a manual reproduction, browser/device checks, benchmarks, or a material gap or
   failure reviewers need to understand. Remove it when it adds nothing. Never
