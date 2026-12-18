@@ -151,6 +151,22 @@ defmodule MaveCore.SpacesTest do
     assert "is invalid" in errors_on(invalid_changeset).access_level
   end
 
+  test "marking a key as used writes at most once per minute", %{space: space} do
+    {:ok, %Key{} = key} = Spaces.create_key(space)
+    assert is_nil(key.last_used_at)
+
+    assert {:ok, %Key{last_used_at: %DateTime{} = first_use} = key} = Spaces.update_last_used(key)
+    assert {:ok, %Key{last_used_at: ^first_use}} = Spaces.update_last_used(key)
+    assert Repo.get!(Key, key.id).last_used_at == first_use
+
+    stale = DateTime.add(first_use, -61, :second)
+    key = key |> Ecto.Changeset.change(last_used_at: stale) |> Repo.update!()
+
+    assert {:ok, %Key{last_used_at: refreshed}} = Spaces.update_last_used(key)
+    assert DateTime.compare(refreshed, stale) == :gt
+    assert Repo.get!(Key, key.id).last_used_at == refreshed
+  end
+
   test "validate_api_jwt keeps time claims optional", %{space: space} do
     {:ok, %Key{} = key} = Spaces.create_key(space)
     token = signed_api_jwt(key, %{"sub" => space.id})
