@@ -284,7 +284,8 @@ defmodule MaveCore.Embeds do
     )
     |> Repo.one()
     |> case do
-      %Embed{} = embed -> preload_embed(embed)
+      # The space was loaded by the join; only the other associations need queries.
+      %Embed{} = embed -> preload_embed_once(embed)
       nil -> nil
     end
   end
