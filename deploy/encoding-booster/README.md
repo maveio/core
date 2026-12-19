@@ -242,6 +242,23 @@ work with a retryable `429`. Each process includes a random
 `X-Mave-Booster-Instance` response header and logs the same identifier so
 parallel flow outputs can be correlated with distinct serverless instances.
 
+Every finished warmup, encode, concat, transfer and HLS request writes one
+`booster-usage` log line with the instance identifier, route, HTTP status,
+request duration, instance uptime and the largest resident memory of any media
+process the instance has completed:
+
+```text
+booster-usage instance=4f1c2a route=encode status=200 elapsed_ms=41872 uptime_ms=96310 child_peak_memory_mb=1840
+```
+
+Serverless capacity is billed per running instance, not per request. Summing
+the highest `uptime_ms` per instance approximates the billed instance time, and
+the per-route durations show how much of it was work, warmup or idle. Use
+`child_peak_memory_mb` across representative sources, including the largest
+supported resolution, before lowering the container's memory limit. The value
+is a running maximum per instance, so the request that raises it is the one
+that needed that much. The line contains no URLs, object keys or parameters.
+
 Core retries transient `429`, `500`, `502`, `503`, `504`, and transport failures using
 the bounded backoff above before delegating to FLAME. Deterministic request or
 FFmpeg failures are not retried.
