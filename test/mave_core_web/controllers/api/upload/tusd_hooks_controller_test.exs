@@ -180,6 +180,8 @@ defmodule MaveCoreWeb.Api.Upload.TusdHooksControllerTest do
              SettingsSerializer.public_embed_id(space, embed)
 
     assert sanitized_metadata["mave_upload_expires_at"]
+    assert {started_at, ""} = Integer.parse(sanitized_metadata["mave_upload_started_at"])
+    assert_in_delta started_at, System.system_time(:second), 5
     assert_receive {:prewarm, ^space_hash}
 
     post_receive_conn =
@@ -189,14 +191,71 @@ defmodule MaveCoreWeb.Api.Upload.TusdHooksControllerTest do
           "Upload" => %{
             "ID" => upload_id,
             "Size" => 100_000_000,
-            "Offset" => 50_000_000,
-            "MetaData" => sanitized_metadata
+            "Offset" => 99_000_000,
+            "MetaData" =>
+              Map.put(sanitized_metadata, "mave_upload_started_at", to_string(started_at - 60))
           }
         }
       })
 
     assert %{"status" => "ok", "action" => "encoding_booster_warmup"} =
              json_response(post_receive_conn, 200)
+
+    assert_receive {:prewarm, ^space_hash}
+  end
+
+  test "does not warm the booster when a large upload starts or is far from done", %{conn: conn} do
+    space = space_fixture()
+    space_hash = space.hash
+    embed = placeholder_video_embed_fixture(space, %{name: "Large Upload"})
+    size = 2_000_000_000
+
+    Application.put_env(:mave_core, :encoding_booster_prewarmer, EncodingBoosterPrewarmerStub)
+    Application.put_env(:mave_core, :encoding_booster_prewarmer_owner, self())
+
+    created =
+      post(conn, ~p"/internal/upload-hooks/tusd?secret=hook_secret", %{
+        "Type" => "pre-create",
+        "Event" => %{
+          "Upload" => %{
+            "Size" => size,
+            "MetaData" => upload_metadata(embed, %{"filetype" => "video/mp4"})
+          }
+        }
+      })
+
+    assert %{"ChangeFileInfo" => %{"ID" => upload_id, "MetaData" => metadata}} =
+             json_response(created, 200)
+
+    refute_received {:prewarm, _space_hash}
+
+    receive_hook = fn offset, elapsed_seconds ->
+      started_at = System.system_time(:second) - elapsed_seconds
+
+      post(build_conn(), ~p"/internal/upload-hooks/tusd?secret=hook_secret", %{
+        "Type" => "post-receive",
+        "Event" => %{
+          "Upload" => %{
+            "ID" => upload_id,
+            "Size" => size,
+            "Offset" => offset,
+            "MetaData" => Map.put(metadata, "mave_upload_started_at", to_string(started_at))
+          }
+        }
+      })
+    end
+
+    # 10 MB/s with 1.5 GB to go: more than two minutes left.
+    assert %{"status" => "ok", "action" => "ignored"} =
+             json_response(receive_hook.(500_000_000, 50), 200)
+
+    refute_received {:prewarm, _space_hash}
+
+    # 10 MB/s with 200 MB to go: about twenty seconds left.
+    assert %{"status" => "ok", "action" => "encoding_booster_warmup"} =
+             json_response(receive_hook.(1_800_000_000, 180), 200)
+
+    assert_receive {:prewarm, ^space_hash}
   end
 
   test "pre-create cannot replay or expand persisted upload authorization", %{conn: conn} do
@@ -274,7 +333,11 @@ defmodule MaveCoreWeb.Api.Upload.TusdHooksControllerTest do
             "ID" => "upload-receiving-123",
             "Size" => 100_000_000,
             "Offset" => 50_000_000,
-            "MetaData" => upload_metadata(embed, %{"filetype" => "video/mp4"})
+            "MetaData" =>
+              upload_metadata(embed, %{
+                "filetype" => "video/mp4",
+                "mave_upload_started_at" => to_string(System.system_time(:second) - 20)
+              })
           }
         }
       })

@@ -11,6 +11,7 @@ defmodule MaveCore.Uploads do
   alias MaveCore.Embeds
   alias MaveCore.Embeds.Embed
   alias MaveCore.EncodingBooster
+  alias MaveCore.EncodingBooster.WarmupSchedule
   alias MaveCore.Flow
   alias MaveCore.Flow.Run
   alias MaveCore.Media.Storage
@@ -29,6 +30,7 @@ defmodule MaveCore.Uploads do
   @trusted_upload_space_hash "mave_upload_space_hash"
   @trusted_upload_subject "mave_upload_subject"
   @trusted_upload_expires_at "mave_upload_expires_at"
+  @trusted_upload_started_at "mave_upload_started_at"
   @upload_extension_by_content_type %{
     "application/octet-stream" => "bin",
     "audio/aac" => "aac",
@@ -64,7 +66,7 @@ defmodule MaveCore.Uploads do
          metadata <- normalize_metadata(Map.get(upload, "MetaData", %{})),
          {:ok, scope} <- fetch_signed_upload_scope(metadata, opts),
          :ok <- authorize_upload_size(scope, upload) do
-      maybe_warm_encoding_boosters(scope, metadata)
+      maybe_warm_encoding_boosters(scope, metadata, :pre_create, upload)
       {:ok, scope}
     else
       {:error, reason} -> {:error, reason}
@@ -105,8 +107,10 @@ defmodule MaveCore.Uploads do
          metadata <- normalize_metadata(Map.get(upload, "MetaData", %{})),
          {:ok, scope} <- fetch_upload_scope(metadata, opts),
          :ok <- authorize_upload_size(scope, upload) do
-      maybe_warm_encoding_boosters(scope, metadata)
-      {:ok, %{action: "encoding_booster_warmup"}}
+      case maybe_warm_encoding_boosters(scope, metadata, :post_receive, upload) do
+        :warmed -> {:ok, %{action: "encoding_booster_warmup"}}
+        :skipped -> {:ok, :ignored}
+      end
     end
   end
 
@@ -122,7 +126,7 @@ defmodule MaveCore.Uploads do
          metadata <- normalize_metadata(Map.get(upload, "MetaData", %{})),
          {:ok, scope} <- fetch_upload_scope(metadata, opts),
          :ok <- authorize_upload_size(scope, upload) do
-      maybe_warm_encoding_boosters(scope, metadata)
+      maybe_warm_encoding_boosters(scope, metadata, :post_finish, upload)
       upload_id = present(metadata, "upload_id") || Map.get(upload, "ID")
 
       result = dispatch_upload_action_idempotently(scope, bucket, key, metadata, upload)
@@ -232,13 +236,24 @@ defmodule MaveCore.Uploads do
       not custom_subtitle?(metadata)
   end
 
-  defp maybe_warm_encoding_boosters(%{space: %Space{hash: space_hash}}, metadata) do
-    unless custom_thumbnail?(metadata) or custom_audio_track?(metadata) or
-             custom_subtitle?(metadata) do
+  # Booster capacity is billed while it waits, so only the hooks that are close
+  # to the start of processing warm it. See `WarmupSchedule` for the rules.
+  defp maybe_warm_encoding_boosters(%{space: %Space{hash: space_hash}}, metadata, event, upload) do
+    if standard_upload?(metadata) and
+         WarmupSchedule.due?(event, upload_progress(upload, metadata)) do
       encoding_booster_prewarmer().warmup_async(space_hash)
+      :warmed
+    else
+      :skipped
     end
+  end
 
-    :ok
+  defp upload_progress(upload, metadata) do
+    %{
+      size: authorized_upload_size(upload),
+      offset: parse_upload_size(Map.get(upload, "Offset")),
+      started_at: parse_integer(present(metadata, @trusted_upload_started_at), nil)
+    }
   end
 
   defp encoding_booster_prewarmer do
@@ -551,7 +566,9 @@ defmodule MaveCore.Uploads do
       @trusted_upload_key_id => to_string(upload_authorization.key_id),
       @trusted_upload_space_hash => to_string(upload_authorization.space_hash),
       @trusted_upload_subject => to_string(upload_authorization.subject),
-      @trusted_upload_expires_at => to_string(upload_authorization.expires_at)
+      @trusted_upload_expires_at => to_string(upload_authorization.expires_at),
+      # Lets later progress hooks estimate when the upload will finish.
+      @trusted_upload_started_at => to_string(System.system_time(:second))
     })
   end
 

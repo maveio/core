@@ -113,12 +113,32 @@ suite against their bundled FFmpeg. The test executable is mounted only for
 the build check and is not included in the published image.
 
 Normal video uploads asynchronously hit the CPU booster's `/warmup` endpoint
-and the GPU booster's `/health` endpoint from the authorized tusd `pre-create`
-hook. CPU warmup deliberately uses a route other than the configured platform
-health check so its held requests count toward Scaleway autoscaling. The
-non-blocking `post-receive` hook refreshes CPU capacity while bytes continue to
-arrive. This overlaps serverless cold start with the user's upload without
-delaying or rejecting the upload when warmup fails.
+and the GPU booster's `/health` endpoint from the authorized tusd hooks. CPU
+warmup deliberately uses a route other than the configured platform health
+check so its held requests count toward Scaleway autoscaling. This overlaps
+serverless cold start with the end of the user's upload without delaying or
+rejecting the upload when warmup fails.
+
+Serverless capacity is billed for as long as an instance runs, including while
+it only holds a warmup request. Warmups are therefore limited to the hooks that
+are close to the start of processing:
+
+| Hook | Warms when |
+| --- | --- |
+| `pre-create` | The declared size is at most `MAVE_ENCODING_BOOSTER_WARMUP_IMMEDIATE_BYTES` (256 MiB), so the upload can finish before a progress hook reacts |
+| `post-receive` | The upload's average rate since `pre-create` puts its end within `MAVE_ENCODING_BOOSTER_WARMUP_LEAD_MS` (45 seconds) |
+| `post-finish` | Always, to keep capacity until the first encode request arrives |
+
+Keep the lead time above tusd's `-progress-hooks-interval` plus the booster's
+cold start; with a 20-second interval, 45 seconds starts capacity 25 to 45
+seconds before a steadily progressing upload ends. An upload with a deferred
+size, or one that was paused long enough to distort its average rate, is warmed
+when it finishes. Each API node also holds at most
+`MAVE_ENCODING_BOOSTER_WARMUP_MAX_IN_FLIGHT` warmup requests at a time (twice
+`MAVE_ENCODING_BOOSTER_WARMUP_REQUESTS` by default), so overlapping hooks and
+batch uploads top up the warm capacity instead of multiplying it. Raise the
+lead time or the ceiling when cold starts delay the first renditions; lower
+them when idle instance time dominates the bill.
 
 ## H.264 quality and bitrate
 
@@ -196,7 +216,11 @@ MAVE_ENCODING_BOOSTER_IAM_SECRET_KEY=<secret-management value>
 MAVE_ENCODING_BOOSTER_FALLBACK_ENABLED=true
 MAVE_ENCODING_BOOSTER_READINESS_CHECK_ENABLED=true
 MAVE_ENCODING_BOOSTER_READINESS_TIMEOUT_MS=1500
+MAVE_ENCODING_BOOSTER_WARMUP_REQUESTS=12
 MAVE_ENCODING_BOOSTER_WARMUP_HOLD_MS=15000
+MAVE_ENCODING_BOOSTER_WARMUP_LEAD_MS=45000
+MAVE_ENCODING_BOOSTER_WARMUP_IMMEDIATE_BYTES=268435456
+MAVE_ENCODING_BOOSTER_WARMUP_MAX_IN_FLIGHT=24
 MAVE_ENCODING_BOOSTER_RETRY_BACKOFF_MS=250,500,1000
 MAVE_ENCODING_BOOSTER_BUSY_RETRY_BACKOFF_MS=250,500,1000,2000,4000
 MAVE_ENCODING_BOOSTER_RETRY_JITTER_MS=100
