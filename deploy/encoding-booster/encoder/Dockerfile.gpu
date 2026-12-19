@@ -1,6 +1,6 @@
 ARG FFMPEG_VERSION=9.1
 
-FROM golang:1.27.3-alpine3.23 AS app-build
+FROM golang:1.27.5-alpine3.25 AS app-build
 
 WORKDIR /src
 COPY go.mod *.go ./
@@ -63,9 +63,11 @@ ENV DEBIAN_FRONTEND=noninteractive \
     NVIDIA_DRIVER_CAPABILITIES=compute,video,utility \
     NVIDIA_VISIBLE_DEVICES=all
 
+# Naming packages from the base image upgrades them to the patched versions
+# when the published base image has not been refreshed yet.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-      apt libapt-pkg6.0t64 libc-bin libc6 \
+      apt libapt-pkg6.0t64 libc-bin libc6 login passwd \
       ca-certificates libdav1d7 libgnutls30t64 libmp3lame0 libopus0 libseccomp2 \
       libsvtav1enc1d1 libwebp7 libwebpmux3 libx264-164 libx265-199 zlib1g \
     && sed -i -e '/^mozilla\/emSign_ECC_Root_CA_-_G3.crt$/s/^/!/' \
