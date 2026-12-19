@@ -26,7 +26,7 @@ ARG RUNNER_IMAGE="docker.io/ubuntu:26.04@sha256:da6fc2be547864451aa253836dd926da
 
 FROM node:24.22.1-bookworm-slim@sha256:55fb5f5a527ea2c5c4a95f963e48ef90aa38c7b346054fdc8ee9957a2b55d205 AS node_build
 
-FROM golang:1.27.3-alpine3.23 AS media_broker_build
+FROM golang:1.27.5-alpine3.25 AS media_broker_build
 WORKDIR /src
 COPY deploy/encoding-booster/encoder/sandbox/broker/ ./
 RUN go test ./... && CGO_ENABLED=0 go build -trimpath -o /mave-media-broker .

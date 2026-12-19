@@ -1,6 +1,6 @@
 ARG FFMPEG_VERSION=9.1
 
-FROM golang:1.27.3-alpine3.23 AS app-build
+FROM golang:1.27.5-alpine3.25 AS app-build
 WORKDIR /src
 COPY go.mod *.go ./
 COPY assets/play.png ./assets/play.png
