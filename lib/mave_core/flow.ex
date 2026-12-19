@@ -1976,6 +1976,7 @@ defmodule MaveCore.Flow do
               execution_metadata:
                 step_run.execution_metadata
                 |> merge_step_execution_metadata(execution_metadata)
+                |> record_prior_attempt(step_run.started_at)
                 |> retry_execution_metadata(attempt, max_attempts, seconds),
               error: transient_retry_error(reason, attempt, max_attempts, seconds)
             })
@@ -2155,6 +2156,21 @@ defmodule MaveCore.Flow do
   defp retry_jitter_seconds(execution, attempt, jitter_seconds) do
     :erlang.phash2({execution.run.id, execution.step_run.step_id, attempt}, jitter_seconds + 1)
   end
+
+  # A retry clears the step's timestamps. Keeping the time earlier attempts
+  # took lets usage reports count the work that was repeated.
+  defp record_prior_attempt(metadata, %DateTime{} = started_at) do
+    elapsed_ms = max(DateTime.diff(DateTime.utc_now(), started_at, :millisecond), 0)
+    prior = Map.get(metadata, "prior_attempts")
+    prior = if is_map(prior), do: prior, else: %{}
+
+    Map.put(metadata, "prior_attempts", %{
+      "count" => non_negative_integer(prior["count"], 0) + 1,
+      "elapsed_ms" => non_negative_integer(prior["elapsed_ms"], 0) + elapsed_ms
+    })
+  end
+
+  defp record_prior_attempt(metadata, _started_at), do: metadata
 
   defp retry_execution_metadata(metadata, attempt, max_attempts, seconds) when is_map(metadata) do
     metadata
