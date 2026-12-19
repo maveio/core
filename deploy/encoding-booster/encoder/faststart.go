@@ -60,7 +60,15 @@ func uploadFaststartVideo(ctx context.Context, writer http.ResponseWriter, args 
 		close(progressDone)
 	}()
 	done := make(chan error, 1)
-	go func() { done <- command.Wait() }()
+	go func() {
+		// Wait closes the stderr pipe, which can drop FFmpeg's final progress
+		// lines. Let the reader reach the end of the stream first.
+		select {
+		case <-progressDone:
+		case <-ctx.Done():
+		}
+		done <- command.Wait()
+	}()
 	capacity := upload.PartSizeBytes * int64(len(upload.PartURLs))
 	// This path is for short previews, not full-length videos. Bound scratch
 	// use independently of the storage destination's permitted upload size.
