@@ -148,6 +148,12 @@ coordinator fail or continue the run according to the step's required policy.
 An explicit operator retry from `/flow/runs` starts a new automatic cycle while
 preserving the lifetime step attempt count for diagnostics.
 
+An automatic retry clears `started_at` and `completed_at`, so those columns
+describe the latest execution only. The time spent in earlier executions is
+accumulated in `execution_metadata.prior_attempts` as `count` and `elapsed_ms`.
+Add it to the step's own duration when reporting how long work really ran,
+for example when estimating compute usage.
+
 Recovery cancels the orphaned Oban job before scheduling its replacement.
 Jobs belonging to terminal runs complete as cleanup and are not retried.
 Recovering a failed run keeps succeeded steps and their artifacts intact. Any

@@ -3616,6 +3616,8 @@ defmodule MaveCore.FlowTest do
     assert get_in(step.execution_metadata, ["retry", "automatic"]) == true
     assert get_in(step.execution_metadata, ["retry", "next_attempt"]) == 2
     assert get_in(step.execution_metadata, ["retry_policy", "cycle_attempts"]) == 1
+    assert %{"count" => 1, "elapsed_ms" => elapsed_ms} = step.execution_metadata["prior_attempts"]
+    assert is_integer(elapsed_ms) and elapsed_ms >= 0
 
     assert {:error, error} = FlowStepWorker.perform(job)
     assert error =~ "flame_execution_failed"
@@ -3623,6 +3625,7 @@ defmodule MaveCore.FlowTest do
     step = Repo.get_by!(StepRun, flow_run_id: run.id, step_id: "video")
     assert step.status == "failed"
     assert step.attempt == 2
+    assert step.execution_metadata["prior_attempts"]["count"] == 1
     assert %DateTime{} = step.completed_at
     assert step.error =~ "flame_execution_failed"
   end
