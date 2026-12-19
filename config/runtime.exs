@@ -494,6 +494,10 @@ if config_env() == :prod do
     readiness_timeout_ms: parse_integer_env.("MAVE_ENCODING_BOOSTER_READINESS_TIMEOUT_MS", 1_000),
     warmup_requests: parse_integer_env.("MAVE_ENCODING_BOOSTER_WARMUP_REQUESTS", 12),
     warmup_hold_ms: parse_integer_env.("MAVE_ENCODING_BOOSTER_WARMUP_HOLD_MS", 15_000),
+    warmup_lead_ms: parse_integer_env.("MAVE_ENCODING_BOOSTER_WARMUP_LEAD_MS", 45_000),
+    warmup_immediate_bytes:
+      parse_integer_env.("MAVE_ENCODING_BOOSTER_WARMUP_IMMEDIATE_BYTES", 256 * 1024 * 1024),
+    warmup_max_in_flight: parse_integer_env.("MAVE_ENCODING_BOOSTER_WARMUP_MAX_IN_FLIGHT", nil),
     connect_timeout_ms: parse_integer_env.("MAVE_ENCODING_BOOSTER_CONNECT_TIMEOUT_MS", 10_000),
     receive_timeout_ms:
       parse_integer_env.("MAVE_ENCODING_BOOSTER_RECEIVE_TIMEOUT_MS", 60 * 60 * 1000),

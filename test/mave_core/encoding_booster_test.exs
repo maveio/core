@@ -6,6 +6,7 @@ defmodule MaveCore.EncodingBoosterTest do
   alias MaveCore.EncodingBooster
   alias MaveCore.EncodingBooster.Concat
   alias MaveCore.EncodingBooster.Faststart
+  alias MaveCore.EncodingBooster.WarmupLimiter
 
   defmodule FaststartAdapterStub do
     @moduledoc false
@@ -965,6 +966,43 @@ defmodule MaveCore.EncodingBoosterTest do
     assert_receive :cpu_warmup_requested
   end
 
+  test "tops up held warmup requests instead of repeating them for every hook" do
+    configure_booster(warmup_requests: 3, warmup_max_in_flight: 4, warmup_hold_ms: 0)
+    Req.default_options(plug: {Req.Test, __MODULE__})
+    owner = self()
+    baseline = WarmupLimiter.in_flight(:cpu)
+
+    Req.Test.expect(__MODULE__, 4, fn conn ->
+      send(owner, {:cpu_warmup_held, self()})
+
+      receive do
+        :release -> :ok
+      after
+        5_000 -> :ok
+      end
+
+      send_resp(conn, 200, ~s({"status":"ok"}))
+    end)
+
+    assert :ok = EncodingBooster.warmup_async("ubg50")
+
+    first_burst =
+      for _request <- 1..3 do
+        assert_receive {:cpu_warmup_held, holder}
+        holder
+      end
+
+    assert :ok = EncodingBooster.warmup_async("ubg50")
+    assert_receive {:cpu_warmup_held, top_up}
+    assert WarmupLimiter.in_flight(:cpu) == baseline + 4
+
+    assert :ok = EncodingBooster.warmup_async("ubg50")
+    refute_receive {:cpu_warmup_held, _holder}, 100
+
+    Enum.each([top_up | first_burst], &send(&1, :release))
+    assert eventually(fn -> WarmupLimiter.in_flight(:cpu) == baseline end)
+  end
+
   test "CPU encode delegates when prewarmed capacity is not ready", %{
     output_path: output_path
   } do
@@ -1359,6 +1397,14 @@ defmodule MaveCore.EncodingBoosterTest do
              )
 
     refute File.exists?(output_path)
+  end
+
+  defp eventually(check, attempts \\ 50) do
+    cond do
+      check.() -> true
+      attempts == 0 -> false
+      true -> Process.sleep(20) && eventually(check, attempts - 1)
+    end
   end
 
   defp configure_booster(overrides \\ []) do

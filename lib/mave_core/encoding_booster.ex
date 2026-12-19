@@ -195,6 +195,7 @@ defmodule MaveCore.EncodingBooster do
   """
 
   alias MaveCore.EncodingBooster.{Bundle, Faststart, ProgressEvents, ProgressStream}
+  alias MaveCore.EncodingBooster.WarmupLimiter
   alias MaveCore.GpuEncodingBoosterScaler
   alias MaveCore.Media.Storage
   alias MaveCore.{PublicHttpUrl, SafeFile}
@@ -296,27 +297,17 @@ defmodule MaveCore.EncodingBooster do
   Starts enabled boosters in the background while a user is still uploading.
 
   Warmup is deliberately best-effort: it never delays or rejects an upload.
+  Held warmup requests are what the autoscaler counts, so requests that are
+  already in flight from this node are topped up to the configured ceiling
+  instead of being repeated for every hook and every concurrent upload.
   """
   @spec warmup_async(String.t() | nil) :: :ok
   def warmup_async(space_hash) when is_binary(space_hash) do
     profiles = Enum.filter([:cpu, :gpu], &enabled?/1)
 
     if profiles != [] do
-      _ =
-        Task.start(fn ->
-          maybe_scale_gpu(profiles)
-
-          warmup_targets = Enum.flat_map(profiles, &profile_warmup_targets/1)
-
-          warmup_targets
-          |> Task.async_stream(&warmup/1,
-            max_concurrency: length(warmup_targets),
-            ordered: false,
-            timeout: 90_000,
-            on_timeout: :kill_task
-          )
-          |> Stream.run()
-        end)
+      reservations = Enum.map(profiles, &reserve_warmup/1)
+      _ = Task.start(fn -> run_warmups(profiles, reservations) end)
     end
 
     :ok
@@ -324,8 +315,45 @@ defmodule MaveCore.EncodingBooster do
 
   def warmup_async(_space_hash), do: :ok
 
-  defp profile_warmup_targets(profile) do
-    List.duplicate(profile, warmup_requests(profile))
+  defp run_warmups(profiles, reservations) do
+    maybe_scale_gpu(profiles)
+
+    targets =
+      Enum.flat_map(reservations, fn {profile, granted} -> List.duplicate(profile, granted) end)
+
+    if targets != [] do
+      targets
+      |> Task.async_stream(&warmup/1,
+        max_concurrency: length(targets),
+        ordered: false,
+        timeout: 90_000,
+        on_timeout: :kill_task
+      )
+      |> Stream.run()
+    end
+  after
+    Enum.each(reservations, fn {profile, granted} -> WarmupLimiter.release(profile, granted) end)
+  end
+
+  defp reserve_warmup(profile) do
+    requests = warmup_requests(profile)
+    granted = WarmupLimiter.reserve(profile, requests, warmup_max_in_flight(profile, requests))
+
+    if granted < requests do
+      Logger.debug(
+        "encoding booster warmup profile=#{profile} requested=#{requests} started=#{granted}"
+      )
+    end
+
+    {profile, granted}
+  end
+
+  # Two bursts cover two uploads that finish together without letting a batch
+  # of uploads hold one instance per file per hook.
+  defp warmup_max_in_flight(profile, requests) do
+    profile
+    |> config_value(:warmup_max_in_flight, requests * 2)
+    |> positive_integer(requests * 2)
   end
 
   defp warmup_requests(:cpu) do
