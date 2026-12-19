@@ -3667,6 +3667,7 @@ func main() {
 	}
 
 	mux := http.NewServeMux()
+	bootedAt := time.Now()
 	instanceID := newInstanceID()
 	readiness := newEncoderReadiness(backend, readinessCacheTTL, runCommand)
 	activity := newActivityTracker()
@@ -3675,14 +3676,14 @@ func main() {
 	// Scaleway excludes the configured health-check path from autoscaling.
 	// Upload warmup traffic therefore needs a distinct route so held requests
 	// count toward the concurrent-request scaling threshold.
-	mux.HandleFunc("/warmup", healthHandler(instanceID, readiness, activity))
+	mux.HandleFunc("/warmup", withUsageLog("warmup", instanceID, bootedAt, healthHandler(instanceID, readiness, activity)))
 	mux.HandleFunc("/idle", idleHandler(activity, bearerToken, time.Duration(idleShutdownSeconds)*time.Second))
 	mux.HandleFunc("/drain", drainHandler(activity, bearerToken, time.Duration(idleShutdownSeconds)*time.Second))
 	mux.HandleFunc("/resume", resumeHandler(activity, bearerToken))
-	mux.HandleFunc("/encode", encodeHandler(time.Duration(timeoutSeconds)*time.Second, instanceID, backend, bearerToken, slots, activity))
-	mux.HandleFunc("/concat", concatHandler(time.Duration(timeoutSeconds)*time.Second, instanceID, bearerToken, slots, activity))
-	mux.HandleFunc("/transfer", transferHandler(time.Duration(timeoutSeconds)*time.Second, instanceID, bearerToken, slots, activity))
-	mux.HandleFunc("/package-hls", packageHLSHandler(time.Duration(timeoutSeconds)*time.Second, instanceID, bearerToken, slots, activity))
+	mux.HandleFunc("/encode", withUsageLog("encode", instanceID, bootedAt, encodeHandler(time.Duration(timeoutSeconds)*time.Second, instanceID, backend, bearerToken, slots, activity)))
+	mux.HandleFunc("/concat", withUsageLog("concat", instanceID, bootedAt, concatHandler(time.Duration(timeoutSeconds)*time.Second, instanceID, bearerToken, slots, activity)))
+	mux.HandleFunc("/transfer", withUsageLog("transfer", instanceID, bootedAt, transferHandler(time.Duration(timeoutSeconds)*time.Second, instanceID, bearerToken, slots, activity)))
+	mux.HandleFunc("/package-hls", withUsageLog("package-hls", instanceID, bootedAt, packageHLSHandler(time.Duration(timeoutSeconds)*time.Second, instanceID, bearerToken, slots, activity)))
 
 	server := &http.Server{
 		Addr: "0.0.0.0:" + port, Handler: mux,
