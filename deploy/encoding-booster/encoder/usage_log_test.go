@@ -5,6 +5,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"regexp"
 	"testing"
 	"time"
@@ -67,6 +68,33 @@ func TestUsageLogDefaultsToOKAndKeepsStreaming(t *testing.T) {
 	}
 	if !bytes.Contains(logged.Bytes(), []byte("route=package-hls status=200 ")) {
 		t.Fatalf("unexpected usage line: %q", logged.String())
+	}
+}
+
+func TestUsageLogIsolatesMediaMemoryByRequest(t *testing.T) {
+	t.Setenv("MAVE_MEDIA_SANDBOX", "disabled")
+	logged := captureLog(t)
+	handler := withUsageLog("encode", "instance", time.Now(), func(_ http.ResponseWriter, request *http.Request) {
+		if request.URL.Path == "/idle" {
+			return
+		}
+		// Run the test binary as a short-lived child without requiring FFmpeg.
+		command := mediaCommand(request.Context(), os.Args[0])
+		command.Args = []string{os.Args[0], "-test.run=^$"}
+		if err := command.Run(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	handler(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/encode", nil))
+	if !regexp.MustCompile(`child_peak_memory_mb=[1-9][0-9]*\n$`).Match(logged.Bytes()) {
+		t.Fatalf("missing media process peak: %s", logged)
+	}
+
+	logged.Reset()
+	handler(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/idle", nil))
+	if !bytes.HasSuffix(logged.Bytes(), []byte("child_peak_memory_mb=0\n")) {
+		t.Fatalf("request inherited a previous process peak: %s", logged)
 	}
 }
 

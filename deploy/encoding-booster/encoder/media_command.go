@@ -11,7 +11,25 @@ import (
 
 const mediaProtocols = "file,http,https,tcp,tls,crypto,pipe"
 
-func mediaCommand(ctx context.Context, executable string, args ...string) *exec.Cmd {
+type mediaProcess struct {
+	*exec.Cmd
+	usage *requestUsage
+}
+
+func (command *mediaProcess) Wait() error {
+	err := command.Cmd.Wait()
+	command.usage.record(command.ProcessState)
+	return err
+}
+
+func (command *mediaProcess) Run() error {
+	if err := command.Start(); err != nil {
+		return err
+	}
+	return command.Wait()
+}
+
+func mediaCommand(ctx context.Context, executable string, args ...string) *mediaProcess {
 	args = restrictedMediaArgs(args)
 	var configErr error
 	switch os.Getenv("MAVE_MEDIA_SANDBOX") {
@@ -37,7 +55,8 @@ func mediaCommand(ctx context.Context, executable string, args ...string) *exec.
 			command.Env = append(command.Env, key+"="+value)
 		}
 	}
-	return command
+	usage, _ := ctx.Value(usageKey{}).(*requestUsage)
+	return &mediaProcess{Cmd: command, usage: usage}
 }
 
 func restrictedMediaArgs(args []string) []string {
@@ -114,7 +133,7 @@ func (output *boundedCommandOutput) Write(data []byte) (int, error) {
 	return size, nil
 }
 
-func mediaCommandOutput(command *exec.Cmd) ([]byte, error) {
+func mediaCommandOutput(command *mediaProcess) ([]byte, error) {
 	output := &boundedCommandOutput{}
 	command.Stdout = output
 	command.Stderr = output

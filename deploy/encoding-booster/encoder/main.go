@@ -23,7 +23,6 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -1977,7 +1976,7 @@ func resumeHandler(tracker *activityTracker, bearerToken string) http.HandlerFun
 
 func streamEncodingBundle(
 	writer http.ResponseWriter,
-	command *exec.Cmd,
+	command *mediaProcess,
 	stdout io.Reader,
 	firstChunk []byte,
 	firstReadErr error,
