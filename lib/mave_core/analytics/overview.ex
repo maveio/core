@@ -147,8 +147,7 @@ defmodule MaveCore.Analytics.Overview do
           error
       end
     else
-      cte = views_cte(space_hash, %{window | previous_from: window.from})
-      run_top_videos(cte, limit, sort, [])
+      run_top_videos(views_cte(), limit, sort, [space_hash, window.from, window.to])
     end
   end
 
@@ -162,7 +161,7 @@ defmodule MaveCore.Analytics.Overview do
     FROM views
     GROUP BY embed_hash
     ORDER BY #{top_order(sort)}
-    LIMIT #{limit}
+    LIMIT {$#{length(params)}:UInt64}
     SETTINGS max_threads = 1, max_memory_usage = #{query_limit(:read_memory_bytes, 536_870_912)},
       max_block_size = 512, preferred_block_size_bytes = 524288,
       aggregation_memory_efficient_merge_threads = 1,
@@ -175,7 +174,7 @@ defmodule MaveCore.Analytics.Overview do
       fn rows ->
         {:ok, Enum.map(rows, &top_video/1)}
       end,
-      params
+      params ++ [limit]
     )
   end
 
@@ -210,16 +209,20 @@ defmodule MaveCore.Analytics.Overview do
           error
       end
     else
-      run_overview(views_cte(space_hash, window), period, window, [])
+      run_overview(views_cte(), period, window, [space_hash, window.previous_from, window.to])
     end
   end
 
   defp run_overview(cte, period, window, params) do
+    # The prepared CTE binds an additional generation list.
+    current_start = "{$#{length(params)}:DateTime64(6)}"
+    previous_end = "{$#{length(params) + 1}:DateTime64(6)}"
+
     sql = """
     /* mave_perf:spaces.overview */
     #{cte}
     SELECT kind AS category,
-      multiIf(kind = 'total', if(started_at >= #{datetime_literal(window.from)}, 'current', 'previous'),
+      multiIf(kind = 'total', if(started_at >= #{current_start}, 'current', 'previous'),
         kind = 'series', formatDateTime(toDateTime(#{bucket_sql(window.bucket)}(started_at, 'UTC'), 'UTC'), '%Y-%m-%d %H:%i:%S', 'UTC'),
         kind = 'device', ifNull(device, ''), kind = 'browser', ifNull(browser, ''),
         kind = 'os', ifNull(os, ''), kind = 'website', ifNull(website, ''),
@@ -229,9 +232,9 @@ defmodule MaveCore.Analytics.Overview do
       toFloat64(if(kind = 'total', ifNotFinite(avgIf(completion, video_duration > 0), 0), 0)) AS value,
       [#{reach_counts_sql()}] AS reach_counts
     FROM views
-    ARRAY JOIN if(started_at >= #{datetime_literal(window.from)},
+    ARRAY JOIN if(started_at >= #{current_start},
       ['total', 'series', 'device', 'browser', 'os', 'website', 'hour'], ['total']) AS kind
-    WHERE started_at >= #{datetime_literal(window.from)} OR started_at < #{datetime_literal(window.previous_to)}
+    WHERE started_at >= #{current_start} OR started_at < #{previous_end}
     GROUP BY kind, key
     ORDER BY category, views DESC, key
     LIMIT 168 BY category
@@ -247,7 +250,7 @@ defmodule MaveCore.Analytics.Overview do
       fn rows ->
         {:ok, build_overview(rows, period, window)}
       end,
-      params
+      params ++ [window.from, window.previous_to]
     )
   end
 
@@ -259,7 +262,7 @@ defmodule MaveCore.Analytics.Overview do
   end
 
   # One row per (video, session) with at least one second watched.
-  defp views_cte(space_hash, window) do
+  defp views_cte() do
     """
     WITH ordered AS (
       SELECT
@@ -284,9 +287,9 @@ defmodule MaveCore.Analytics.Overview do
           ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
         ) AS next_name
       FROM #{clickhouse_database_name()}.events
-      PREWHERE space_hash = #{string_literal(space_hash)}
-        AND timestamp >= #{datetime_literal(window.previous_from)}
-        AND timestamp < #{datetime_literal(window.to)}
+      PREWHERE space_hash = {$0:String}
+        AND timestamp >= {$1:DateTime64(6)}
+        AND timestamp < {$2:DateTime64(6)}
       WHERE name IN ('play', 'pause')
     ),
     views AS (
@@ -490,19 +493,5 @@ defmodule MaveCore.Analytics.Overview do
       {:ok, %{rows: rows}} -> mapper.(rows)
       _ -> default
     end
-  end
-
-  defp datetime_literal(dt) do
-    "parseDateTime64BestEffort(#{string_literal(DateTime.to_iso8601(dt))})"
-  end
-
-  defp string_literal(value) do
-    escaped =
-      value
-      |> to_string()
-      |> String.replace("\\", "\\\\")
-      |> String.replace("'", "\\'")
-
-    "'#{escaped}'"
   end
 end

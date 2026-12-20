@@ -43,41 +43,14 @@ defmodule MaveCore.Analytics do
     year_from = DateTime.new!(Date.new!(now.year, 1, 1), ~T[00:00:00], "Etc/UTC")
 
     db_name = clickhouse_database_name()
-    today_from_lit = datetime_literal(today_from)
-    month_from_lit = datetime_literal(month_from)
-    year_from_lit = datetime_literal(year_from)
-    to_lit = datetime_literal(now)
     threshold = @min_watch_seconds * 1000
 
-    main_metrics_task =
-      Task.async(fn ->
-        get_main_metrics(
-          db_name,
-          space_hash,
-          today_from_lit,
-          month_from_lit,
-          year_from_lit,
-          to_lit,
-          threshold
-        )
-      end)
+    range_params = [space_hash, year_from, now]
+    params = range_params ++ [today_from, month_from]
 
-    unique_watch_time_task =
-      Task.async(fn ->
-        get_all_unique_watch_times(
-          db_name,
-          space_hash,
-          today_from_lit,
-          month_from_lit,
-          year_from_lit,
-          to_lit
-        )
-      end)
-
-    dimensions_task =
-      Task.async(fn ->
-        get_dimensions(db_name, space_hash, year_from_lit, to_lit, threshold)
-      end)
+    main_metrics_task = Task.async(fn -> get_main_metrics(db_name, params, threshold) end)
+    unique_watch_time_task = Task.async(fn -> get_all_unique_watch_times(db_name, params) end)
+    dimensions_task = Task.async(fn -> get_dimensions(db_name, range_params, threshold) end)
 
     %{views: views, watch_time: watch_time} =
       await_task(main_metrics_task, %{
@@ -173,7 +146,7 @@ defmodule MaveCore.Analytics do
           ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
         ) AS next_name
       FROM #{db_name}.events
-      PREWHERE space_hash = #{string_literal(space_hash)}
+      PREWHERE space_hash = {$0:String}
       WHERE name IN ('play', 'pause')
     ),
     session_aggregates AS (
@@ -182,8 +155,8 @@ defmodule MaveCore.Analytics do
         session_id,
         sumIf(
           greatest(toInt64(0), dateDiff('microsecond',
-            greatest(timestamp, #{datetime_literal(from)}),
-            least(next_ts, #{datetime_literal(to)}))),
+            greatest(timestamp, {$1:DateTime64(6)}),
+            least(next_ts, {$2:DateTime64(6)}))),
           name = 'play' AND next_name = 'pause'
         ) AS watch_us
       FROM ordered
@@ -196,15 +169,20 @@ defmodule MaveCore.Analytics do
     GROUP BY embed_hash
     HAVING views > 0
     ORDER BY views DESC, embed_hash ASC
-    LIMIT #{limit}
+    LIMIT {$3:UInt64}
     """
 
-    query_clickhouse(sql, {:error, :analytics_unavailable}, fn rows ->
-      {:ok,
-       Enum.map(rows, fn [embed_hash, views] ->
-         %{embed_hash: embed_hash, views: to_int(views)}
-       end)}
-    end)
+    query_clickhouse(
+      sql,
+      [space_hash, from, to, limit],
+      {:error, :analytics_unavailable},
+      fn rows ->
+        {:ok,
+         Enum.map(rows, fn [embed_hash, views] ->
+           %{embed_hash: embed_hash, views: to_int(views)}
+         end)}
+      end
+    )
   end
 
   def space_monthly_watch_time(space_hash) when is_binary(space_hash) do
@@ -224,8 +202,6 @@ defmodule MaveCore.Analytics do
     month_from = DateTime.new!(Date.new!(now.year, now.month, 1), ~T[00:00:00], "Etc/UTC")
 
     db_name = clickhouse_database_name()
-    month_from_lit = datetime_literal(month_from)
-    to_lit = datetime_literal(now)
 
     sql = """
     /* mave_perf:spaces.monthly_watch_time */
@@ -245,9 +221,9 @@ defmodule MaveCore.Analytics do
           ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
         ) AS next_name
       FROM #{db_name}.events
-      PREWHERE space_hash = #{string_literal(space_hash)}
-        AND timestamp >= #{month_from_lit}
-        AND timestamp < #{to_lit}
+      PREWHERE space_hash = {$0:String}
+        AND timestamp >= {$1:DateTime64(6)}
+        AND timestamp < {$2:DateTime64(6)}
       WHERE name IN ('play', 'pause')
     )
     SELECT
@@ -261,6 +237,7 @@ defmodule MaveCore.Analytics do
 
     query_clickhouse(
       sql,
+      [space_hash, month_from, now],
       {:ok, %{watch_time: %{month: 0}}},
       fn [[watch_time_month]] ->
         {:ok, %{watch_time: %{month: to_int(watch_time_month)}}}
@@ -289,15 +266,7 @@ defmodule MaveCore.Analytics do
 
   defp valid_hash?(value), do: String.match?(value, ~r/^[A-Za-z0-9]+$/)
 
-  defp get_main_metrics(
-         db_name,
-         space_hash,
-         today_from_lit,
-         month_from_lit,
-         year_from_lit,
-         to_lit,
-         threshold
-       ) do
+  defp get_main_metrics(db_name, params, threshold) do
     sql = """
     /* mave_perf:spaces.main_metrics */
     WITH ordered AS (
@@ -316,9 +285,9 @@ defmodule MaveCore.Analytics do
           ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
         ) AS next_name
       FROM #{db_name}.events
-      PREWHERE space_hash = #{string_literal(space_hash)}
-        AND timestamp >= #{year_from_lit}
-        AND timestamp < #{to_lit}
+      PREWHERE space_hash = {$0:String}
+        AND timestamp >= {$1:DateTime64(6)}
+        AND timestamp < {$2:DateTime64(6)}
       WHERE name IN ('play', 'pause')
     ),
     session_aggregates AS (
@@ -326,11 +295,11 @@ defmodule MaveCore.Analytics do
         session_id,
         sumIf(
           greatest(toInt64(0), toUnixTimestamp64Milli(next_ts) - toUnixTimestamp64Milli(timestamp)),
-          name = 'play' AND next_name = 'pause' AND timestamp >= #{today_from_lit}
+          name = 'play' AND next_name = 'pause' AND timestamp >= {$3:DateTime64(6)}
         ) AS watch_ms_today,
         sumIf(
           greatest(toInt64(0), toUnixTimestamp64Milli(next_ts) - toUnixTimestamp64Milli(timestamp)),
-          name = 'play' AND next_name = 'pause' AND timestamp >= #{month_from_lit}
+          name = 'play' AND next_name = 'pause' AND timestamp >= {$4:DateTime64(6)}
         ) AS watch_ms_month,
         sumIf(
           greatest(toInt64(0), toUnixTimestamp64Milli(next_ts) - toUnixTimestamp64Milli(timestamp)),
@@ -351,6 +320,7 @@ defmodule MaveCore.Analytics do
 
     query_clickhouse(
       sql,
+      params,
       %{views: %{today: 0, month: 0, year: 0}, watch_time: %{today: 0, month: 0, year: 0}},
       fn [[views_today, views_month, views_year, wt_today, wt_month, wt_year]] ->
         %{
@@ -365,14 +335,7 @@ defmodule MaveCore.Analytics do
     )
   end
 
-  defp get_all_unique_watch_times(
-         db_name,
-         space_hash,
-         today_from_lit,
-         month_from_lit,
-         year_from_lit,
-         to_lit
-       ) do
+  defp get_all_unique_watch_times(db_name, params) do
     sql = """
     /* mave_perf:spaces.unique_watch_time */
     WITH ordered AS (
@@ -397,9 +360,9 @@ defmodule MaveCore.Analytics do
           ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
         ) AS next_video_time
       FROM #{db_name}.events
-      PREWHERE space_hash = #{string_literal(space_hash)}
-        AND timestamp >= #{year_from_lit}
-        AND timestamp < #{to_lit}
+      PREWHERE space_hash = {$0:String}
+        AND timestamp >= {$1:DateTime64(6)}
+        AND timestamp < {$2:DateTime64(6)}
       WHERE name IN ('play', 'pause')
     ),
     bounded_segments AS (
@@ -445,18 +408,18 @@ defmodule MaveCore.Analytics do
       GROUP BY session_id, second
     )
     SELECT
-      countIf(ts >= #{today_from_lit}) * 1000 AS uwt_today,
-      countIf(ts >= #{month_from_lit}) * 1000 AS uwt_month,
+      countIf(ts >= {$3:DateTime64(6)}) * 1000 AS uwt_today,
+      countIf(ts >= {$4:DateTime64(6)}) * 1000 AS uwt_month,
       count() * 1000 AS uwt_year
     FROM unique_seconds
     """
 
-    query_clickhouse(sql, %{today: 0, month: 0, year: 0}, fn [[uwt_today, uwt_month, uwt_year]] ->
-      %{today: to_int(uwt_today), month: to_int(uwt_month), year: to_int(uwt_year)}
+    query_clickhouse(sql, params, %{today: 0, month: 0, year: 0}, fn [[today, month, year]] ->
+      %{today: to_int(today), month: to_int(month), year: to_int(year)}
     end)
   end
 
-  defp get_dimensions(db_name, space_hash, year_from_lit, to_lit, threshold) do
+  defp get_dimensions(db_name, params, threshold) do
     sql = """
     /* mave_perf:spaces.dimensions */
     WITH ordered AS (
@@ -477,9 +440,9 @@ defmodule MaveCore.Analytics do
           ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
         ) AS next_name
       FROM #{db_name}.events
-      PREWHERE space_hash = #{string_literal(space_hash)}
-        AND timestamp >= #{year_from_lit}
-        AND timestamp < #{to_lit}
+      PREWHERE space_hash = {$0:String}
+        AND timestamp >= {$1:DateTime64(6)}
+        AND timestamp < {$2:DateTime64(6)}
       WHERE name IN ('play', 'pause')
     ),
     session_aggregates AS (
@@ -524,33 +487,38 @@ defmodule MaveCore.Analytics do
     LIMIT 50
     """
 
-    query_clickhouse(sql, %{views_by_month: empty_months(), devices: [], browsers: []}, fn rows ->
-      {month_map, devices, browsers} =
-        Enum.reduce(rows, {%{}, [], []}, fn
-          ["month", month, _dimension, views], {month_map, devices, browsers}
-          when not is_nil(month) ->
-            month_i = to_int(month)
-            update_month_views(month_map, devices, browsers, month_i, views)
+    query_clickhouse(
+      sql,
+      params,
+      %{views_by_month: empty_months(), devices: [], browsers: []},
+      fn rows ->
+        {month_map, devices, browsers} =
+          Enum.reduce(rows, {%{}, [], []}, fn
+            ["month", month, _dimension, views], {month_map, devices, browsers}
+            when not is_nil(month) ->
+              month_i = to_int(month)
+              update_month_views(month_map, devices, browsers, month_i, views)
 
-          ["device", _month, dimension, views], {month_map, devices, browsers} ->
-            device = analytics_dimension(dimension)
-            {month_map, [%{device: device, views: to_int(views)} | devices], browsers}
+            ["device", _month, dimension, views], {month_map, devices, browsers} ->
+              device = analytics_dimension(dimension)
+              {month_map, [%{device: device, views: to_int(views)} | devices], browsers}
 
-          ["browser", _month, dimension, views], {month_map, devices, browsers} ->
-            browser = analytics_dimension(dimension)
-            {month_map, devices, [%{browser: browser, views: to_int(views)} | browsers]}
+            ["browser", _month, dimension, views], {month_map, devices, browsers} ->
+              browser = analytics_dimension(dimension)
+              {month_map, devices, [%{browser: browser, views: to_int(views)} | browsers]}
 
-          _row, acc ->
-            acc
-        end)
+            _row, acc ->
+              acc
+          end)
 
-      %{
-        views_by_month:
-          Enum.map(1..12, fn month -> %{month: month, views: Map.get(month_map, month, 0)} end),
-        devices: Enum.sort_by(devices, & &1.views, :desc),
-        browsers: Enum.sort_by(browsers, & &1.views, :desc)
-      }
-    end)
+        %{
+          views_by_month:
+            Enum.map(1..12, fn month -> %{month: month, views: Map.get(month_map, month, 0)} end),
+          devices: Enum.sort_by(devices, & &1.views, :desc),
+          browsers: Enum.sort_by(browsers, & &1.views, :desc)
+        }
+      end
+    )
   end
 
   defp to_int(nil), do: 0
@@ -602,28 +570,13 @@ defmodule MaveCore.Analytics do
   end
 
   # sobelow_skip ["SQL.Query"]
-  defp query_clickhouse(sql, default, mapper, opts \\ [])
+  defp query_clickhouse(sql, params, default, mapper, opts \\ [])
        when is_binary(sql) and is_function(mapper, 1) do
-    case SQL.query(ClickHouseRepo, sql, [], opts) do
+    case SQL.query(ClickHouseRepo, sql, params, opts) do
       {:ok, %{rows: rows}} -> mapper.(rows)
       _ -> default
     end
   end
 
-  defp datetime_literal(dt) do
-    iso = DateTime.to_iso8601(dt)
-    "parseDateTime64BestEffort(#{string_literal(iso)})"
-  end
-
   defp valid_clickhouse_db_name?(db_name), do: db_name =~ @clickhouse_identifier
-
-  defp string_literal(value) do
-    escaped =
-      value
-      |> to_string()
-      |> String.replace("\\", "\\\\")
-      |> String.replace("'", "\\'")
-
-    "'#{escaped}'"
-  end
 end
