@@ -103,11 +103,6 @@ defmodule MaveCore.Analytics.Video do
   defp get_views_counts(space_hash, embed_hash, today_from_dt, month_from_dt, year_from_dt, to_dt) do
     db_name = clickhouse_database_name()
 
-    today_from_lit = datetime_literal(today_from_dt)
-    month_from_lit = datetime_literal(month_from_dt)
-    year_from_lit = datetime_literal(year_from_dt)
-    to_lit = datetime_literal(to_dt)
-
     sql = """
     /* mave_perf:videos.views_counts */
     WITH ordered AS (
@@ -126,10 +121,10 @@ defmodule MaveCore.Analytics.Video do
           ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
         ) AS next_name
       FROM #{db_name}.events
-      PREWHERE space_hash = #{string_literal(space_hash)}
-        AND embed_hash = #{string_literal(embed_hash)}
-        AND timestamp >= #{year_from_lit}
-        AND timestamp < #{to_lit}
+      PREWHERE space_hash = {$0:String}
+        AND embed_hash = {$1:String}
+        AND timestamp >= {$2:DateTime64(6)}
+        AND timestamp < {$3:DateTime64(6)}
       WHERE name IN ('play', 'pause')
     ),
     sessions AS (
@@ -137,11 +132,11 @@ defmodule MaveCore.Analytics.Video do
         session_id,
         sumIf(
           greatest(toInt64(0), toUnixTimestamp64Milli(next_ts) - toUnixTimestamp64Milli(timestamp)),
-          name = 'play' AND next_name IN ('pause') AND timestamp >= #{today_from_lit}
+          name = 'play' AND next_name IN ('pause') AND timestamp >= {$4:DateTime64(6)}
         ) AS watch_ms_today,
         sumIf(
           greatest(toInt64(0), toUnixTimestamp64Milli(next_ts) - toUnixTimestamp64Milli(timestamp)),
-          name = 'play' AND next_name IN ('pause') AND timestamp >= #{month_from_lit}
+          name = 'play' AND next_name IN ('pause') AND timestamp >= {$5:DateTime64(6)}
         ) AS watch_ms_month,
         sumIf(
           greatest(toInt64(0), toUnixTimestamp64Milli(next_ts) - toUnixTimestamp64Milli(timestamp)),
@@ -157,34 +152,24 @@ defmodule MaveCore.Analytics.Video do
     FROM sessions
     """
 
-    query_clickhouse(sql, %{today: 0, month: 0, year: 0}, fn [
-                                                               [
-                                                                 views_today,
-                                                                 views_month,
-                                                                 views_year
-                                                               ]
-                                                             ] ->
-      %{today: views_today, month: views_month, year: views_year}
-    end)
+    query_clickhouse(
+      sql,
+      [space_hash, embed_hash, year_from_dt, to_dt, today_from_dt, month_from_dt],
+      %{today: 0, month: 0, year: 0},
+      fn [[views_today, views_month, views_year]] ->
+        %{today: views_today, month: views_month, year: views_year}
+      end
+    )
   end
 
   defp get_dropoff_year(space_hash, embed_hash, from_dt, to_dt) do
     db_name = clickhouse_database_name()
 
-    from_lit = datetime_literal(from_dt)
-    to_lit = datetime_literal(to_dt)
-
-    duration = get_duration_seconds(db_name, space_hash, embed_hash, from_lit, to_lit)
+    params = [space_hash, embed_hash, from_dt, to_dt]
+    duration = get_duration_seconds(db_name, params)
 
     views_per_second =
-      get_engagement_per_second_distribution(
-        db_name,
-        space_hash,
-        embed_hash,
-        from_lit,
-        to_lit,
-        duration
-      )
+      get_engagement_per_second_distribution(db_name, params, duration)
       |> build_views_per_second(duration)
 
     %{
@@ -196,10 +181,7 @@ defmodule MaveCore.Analytics.Video do
   defp get_sources_year(space_hash, embed_hash, from_dt, to_dt) do
     db_name = clickhouse_database_name()
 
-    from_lit = datetime_literal(from_dt)
-    to_lit = datetime_literal(to_dt)
-
-    raw_sources = get_top_first_source_urls(db_name, space_hash, embed_hash, from_lit, to_lit)
+    raw_sources = get_top_first_source_urls(db_name, [space_hash, embed_hash, from_dt, to_dt])
 
     grouped =
       raw_sources
@@ -255,19 +237,19 @@ defmodule MaveCore.Analytics.Video do
   defp display_source_path(%{host: host, path: "/"}), do: host
   defp display_source_path(%{host: host, path: path}), do: shorten("#{host}#{path}", 75)
 
-  defp get_duration_seconds(db_name, space_hash, embed_hash, from_lit, to_lit) do
+  defp get_duration_seconds(db_name, params) do
     sql = """
     /* mave_perf:videos.duration */
     SELECT toUInt32(ceil(maxIf(duration,
       isFinite(duration) AND duration > 0 AND duration <= #{@max_dropoff_seconds})))
     FROM #{db_name}.events
-    PREWHERE space_hash = #{string_literal(space_hash)}
-      AND embed_hash = #{string_literal(embed_hash)}
-      AND timestamp >= #{from_lit}
-      AND timestamp < #{to_lit}
+    PREWHERE space_hash = {$0:String}
+      AND embed_hash = {$1:String}
+      AND timestamp >= {$2:DateTime64(6)}
+      AND timestamp < {$3:DateTime64(6)}
     """
 
-    query_clickhouse(sql, 0, fn
+    query_clickhouse(sql, params, 0, fn
       [[duration]] -> bounded_duration_seconds(duration)
       _ -> 0
     end)
@@ -280,17 +262,8 @@ defmodule MaveCore.Analytics.Video do
 
   def bounded_duration_seconds(_duration), do: 0
 
-  defp get_engagement_per_second_distribution(
-         db_name,
-         space_hash,
-         embed_hash,
-         from_lit,
-         to_lit,
-         duration
-       )
+  defp get_engagement_per_second_distribution(db_name, params, duration)
        when is_integer(duration) and duration > 0 and duration <= @max_dropoff_seconds do
-    max_second = duration - 1
-
     sql = """
     /* mave_perf:videos.dropoff_distribution */
     WITH ordered AS (
@@ -315,10 +288,10 @@ defmodule MaveCore.Analytics.Video do
           ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
         ) AS next_name
       FROM #{db_name}.events
-      PREWHERE space_hash = #{string_literal(space_hash)}
-        AND embed_hash = #{string_literal(embed_hash)}
-        AND timestamp >= #{from_lit}
-        AND timestamp < #{to_lit}
+      PREWHERE space_hash = {$0:String}
+        AND embed_hash = {$1:String}
+        AND timestamp >= {$2:DateTime64(6)}
+        AND timestamp < {$3:DateTime64(6)}
       WHERE name IN ('play', 'pause')
     ),
     session_watch AS (
@@ -334,9 +307,9 @@ defmodule MaveCore.Analytics.Video do
     intervals AS (
       SELECT
         session_id,
-        least(toUInt32(#{max_second}), toUInt32(floor(greatest(video_time, 0.0)))) AS start_s,
+        least({$4:UInt32}, toUInt32(floor(greatest(video_time, 0.0)))) AS start_s,
         least(
-          toUInt32(#{max_second}),
+          {$4:UInt32},
           toUInt32(floor(greatest(next_video_time - 0.000001, 0.0)))
         ) AS end_s
       FROM ordered
@@ -355,7 +328,7 @@ defmodule MaveCore.Analytics.Video do
       INNER JOIN session_watch USING (session_id)
       WHERE watch_ms >= #{@min_watch_seconds * 1000}
         AND end_s >= start_s
-        AND start_s <= toUInt32(#{max_second})
+        AND start_s <= {$4:UInt32}
     ),
     session_deltas AS (
       SELECT
@@ -367,7 +340,7 @@ defmodule MaveCore.Analytics.Video do
         UNION ALL
         SELECT session_id, (end_s + 1) AS second, -1 AS delta FROM filtered_intervals
       )
-      WHERE second <= toUInt32(#{duration})
+      WHERE second <= {$5:UInt32}
       GROUP BY session_id, second
     ),
     session_activity AS (
@@ -416,27 +389,18 @@ defmodule MaveCore.Analytics.Video do
       ) AS views
     FROM (
       SELECT number AS second
-      FROM numbers(#{duration})
+      FROM numbers({$5:UInt32})
     ) AS seconds
     LEFT JOIN merged_deltas USING (second)
     ORDER BY second
     """
 
-    query_clickhouse(sql, [], fn rows ->
+    query_clickhouse(sql, params ++ [duration - 1, duration], [], fn rows ->
       Enum.map(rows, fn [second, views] -> %{second: second, views: views} end)
     end)
   end
 
-  defp get_engagement_per_second_distribution(
-         _db_name,
-         _space_hash,
-         _embed_hash,
-         _from_lit,
-         _to_lit,
-         _duration
-       ) do
-    []
-  end
+  defp get_engagement_per_second_distribution(_db_name, _params, _duration), do: []
 
   defp build_views_per_second(distribution, duration)
        when is_integer(duration) and duration > 0 and duration <= @max_dropoff_seconds do
@@ -452,7 +416,7 @@ defmodule MaveCore.Analytics.Video do
 
   defp build_views_per_second(_distribution, _duration), do: []
 
-  defp get_top_first_source_urls(db_name, space_hash, embed_hash, from_lit, to_lit) do
+  defp get_top_first_source_urls(db_name, params) do
     sql = """
     /* mave_perf:videos.sources */
     WITH ordered AS (
@@ -472,10 +436,10 @@ defmodule MaveCore.Analytics.Video do
           ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
         ) AS next_name
       FROM #{db_name}.events
-      PREWHERE space_hash = #{string_literal(space_hash)}
-        AND embed_hash = #{string_literal(embed_hash)}
-        AND timestamp >= #{from_lit}
-        AND timestamp < #{to_lit}
+      PREWHERE space_hash = {$0:String}
+        AND embed_hash = {$1:String}
+        AND timestamp >= {$2:DateTime64(6)}
+        AND timestamp < {$3:DateTime64(6)}
       WHERE name IN ('play', 'pause')
     ),
     session_stats AS (
@@ -498,7 +462,7 @@ defmodule MaveCore.Analytics.Video do
     LIMIT 200
     """
 
-    query_clickhouse(sql, [], fn rows ->
+    query_clickhouse(sql, params, [], fn rows ->
       Enum.map(rows, fn [url, views] -> %{source_url: url, views: views} end)
     end)
   end
@@ -526,11 +490,6 @@ defmodule MaveCore.Analytics.Video do
     end
   end
 
-  defp datetime_literal(dt) do
-    iso = DateTime.to_iso8601(dt)
-    "parseDateTime64BestEffort(#{string_literal(iso)})"
-  end
-
   defp clickhouse_database_name do
     case ClickHouseRepo.config()[:database] || "mave_metrics" do
       db_name when is_binary(db_name) ->
@@ -542,22 +501,13 @@ defmodule MaveCore.Analytics.Video do
   end
 
   # sobelow_skip ["SQL.Query"]
-  defp query_clickhouse(sql, default, mapper) when is_binary(sql) and is_function(mapper, 1) do
-    case SQL.query(ClickHouseRepo, sql, []) do
+  defp query_clickhouse(sql, params, default, mapper)
+       when is_binary(sql) and is_function(mapper, 1) do
+    case SQL.query(ClickHouseRepo, sql, params) do
       {:ok, %{rows: rows}} -> mapper.(rows)
       _ -> default
     end
   end
 
   defp valid_clickhouse_db_name?(db_name), do: db_name =~ @clickhouse_identifier
-
-  defp string_literal(value) do
-    escaped =
-      value
-      |> to_string()
-      |> String.replace("\\", "\\\\")
-      |> String.replace("'", "\\'")
-
-    "'#{escaped}'"
-  end
 end

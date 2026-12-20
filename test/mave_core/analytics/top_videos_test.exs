@@ -78,6 +78,19 @@ defmodule MaveCore.Analytics.TopVideosTest do
              end)
   end
 
+  test "raw fallback keeps microseconds when clipping a view at the one-second threshold" do
+    Application.put_env(:mave_core, :analytics_sessions, enabled: false)
+    start = ~U[2026-08-02 00:00:00.000000Z]
+    stop = DateTime.add(start, 2, :second)
+    pair(1, "AAAAA", "boundary", start, DateTime.add(start, 1, :second))
+
+    assert {:ok, [%{embed_hash: "boundary", views: 1}]} =
+             Analytics.space_top_videos("AAAAA", start, stop)
+
+    assert {:ok, []} =
+             Analytics.space_top_videos("AAAAA", DateTime.add(start, 1, :microsecond), stop)
+  end
+
   test "raw fallback clips crossing segments to the requested period" do
     pair(1, "AAAAA", "crossing", ~U[2026-08-01 23:59:58Z], ~U[2026-08-02 00:00:02Z])
     from = ~U[2026-08-02 00:00:00Z]
