@@ -832,6 +832,54 @@ defmodule MaveCoreWeb.Live.Dashboard.Videos.ShowTest do
     refute has_element?(view, "#audio-track-settings [aria-busy=true]")
   end
 
+  test "Settings keeps the audio row when playback starts before the track is saved", %{
+    conn: conn
+  } do
+    {conn, space} = authenticated_conn(conn)
+
+    embed =
+      video_embed_fixture(space, %{name: "Early playback"}) |> Repo.preload(asset: :current_video)
+
+    video =
+      embed.asset.current_video |> Ecto.Changeset.change(status: "playable") |> Repo.update!()
+
+    run = rendition_run(space, embed)
+    inspected_media(run)
+
+    audio =
+      Repo.insert!(%StepRun{
+        flow_run_id: run.id,
+        step_id: "audio",
+        step_type: "media.transcode_audio",
+        status: "executing"
+      })
+
+    {:ok, view, _} = live(conn, "/videos/#{embed.id}")
+    loader = "#generated-#{audio.id} .animate-spin"
+    assert has_element?(view, loader)
+
+    source = %{"filename" => "audio.mp3", "label" => "Original", "default" => true}
+
+    update_rendition(view, space, embed, audio,
+      status: "succeeded",
+      output: %{"status" => "ok", "audio_tracks" => [source]}
+    )
+
+    assert has_element?(view, loader)
+
+    track =
+      Repo.insert!(%AudioTrack{
+        video_id: video.id,
+        filename: "audio.mp3",
+        label: "Original",
+        default: true
+      })
+
+    Events.broadcast_updated(space.id, embed.id, %{"phase" => "processing"})
+    assert has_element?(view, "#audio-track-language-form-#{track.id}")
+    refute has_element?(view, "#audio-track-settings [aria-busy=true]")
+  end
+
   test "Settings keeps descriptions and subtitles visible until they are editable", %{conn: conn} do
     {conn, space} = authenticated_conn(conn)
 
@@ -894,15 +942,21 @@ defmodule MaveCoreWeb.Live.Dashboard.Videos.ShowTest do
         vtt_filename: "ad.vtt"
       })
 
-    tracks =
-      for sdh <- [false, true] do
-        Repo.insert!(%Subtitle{
-          video_id: video.id,
-          language: "nl",
-          path: "subtitle_#{sdh}.vtt",
-          sdh: sdh
-        })
-      end
+    insert_subtitle = fn sdh ->
+      Repo.insert!(%Subtitle{
+        video_id: video.id,
+        language: "nl",
+        path: "subtitle_#{sdh}.vtt",
+        sdh: sdh
+      })
+    end
+
+    sdh = insert_subtitle.(true)
+    send(view.pid, {:refresh_processing_progress, space.id, embed.id})
+    assert has_element?(view, "#generated-#{subtitles.id} + #generated-subtitle-#{sdh.id}")
+
+    plain = insert_subtitle.(false)
+    tracks = [plain, sdh]
 
     send(view.pid, {:refresh_processing_progress, space.id, embed.id})
 
@@ -928,6 +982,10 @@ defmodule MaveCoreWeb.Live.Dashboard.Videos.ShowTest do
     Events.broadcast_updated(space.id, embed.id, %{"phase" => "processing"})
     assert has_element?(view, "#audio-description-language-form-#{ad.id}")
     for track <- tracks, do: assert(has_element?(view, "#subtitle-language-form-#{track.id}"))
+    html = render(view)
+    {first, _} = :binary.match(html, "subtitle-language-form-#{plain.id}")
+    {second, _} = :binary.match(html, "subtitle-language-form-#{sdh.id}")
+    assert first < second
     refute has_element?(view, "[id^=generated-]")
   end
 
@@ -2136,6 +2194,16 @@ defmodule MaveCoreWeb.Live.Dashboard.Videos.ShowTest do
       })
       |> Repo.insert!()
 
+    other =
+      Repo.insert!(%AudioTrack{
+        video_id: embed.asset.current_video_id,
+        filename: "commentary.mp3",
+        label: "Commentary",
+        language: "fr",
+        default: false,
+        inserted_at: DateTime.add(track.inserted_at, 2, :second)
+      })
+
     {:ok, template} =
       Flow.create_template(%{
         "slug" => "audio-language-loading-#{System.unique_integer([:positive])}",
@@ -2202,6 +2270,7 @@ defmodule MaveCoreWeb.Live.Dashboard.Videos.ShowTest do
     assert has_element?(view, selector <> " input[value='Original']:disabled")
     assert has_element?(view, selector <> " select:disabled")
     assert has_element?(view, selector <> " .animate-spin")
+    assert has_element?(view, selector <> " + div #audio-track-language-form-#{other.id}")
     refute has_element?(view, selector <> " [role=menuitem]")
     refute render(view) =~ "Detecting language"
     refute has_element?(view, "#audio-track-language-form-#{track.id}")

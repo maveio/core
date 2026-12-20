@@ -73,6 +73,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
     socket =
       socket
       |> assign_renditions(assigns.video)
+      |> assign_media_rows(assigns.video, same_embed?)
       |> maybe_allow_poster_upload()
       |> maybe_allow_audio_track_upload()
       |> maybe_allow_audio_description_upload()
@@ -1049,6 +1050,9 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
       <.settings_panel class="fixed top-0 right-0 h-screen z-50">
         <div
           id="video-settings-tab-content"
+          phx-hook="video_settings_scroll"
+          data-tab={@current_tab}
+          data-encoding={if @encoding != [], do: "active"}
           class="relative min-h-full phx-click-loading:cursor-wait"
         >
           <div class="phx-click-loading:opacity-25 phx-click-loading:saturate-0 transition-opacity duration-150">
@@ -1063,6 +1067,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
 
             <.options_tab
               :if={@current_tab == :options}
+              media_rows={@media_rows}
               settings={@settings}
               video={@video}
               uploads={@uploads}
@@ -1769,7 +1774,8 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
   defp normalize_flow_steps(_steps), do: []
 
   attr :settings, :map, required: true
-  attr :video, :map, default: nil
+  attr :video, :map, required: true
+  attr :media_rows, :map, required: true
   attr :uploads, :map, required: true
   attr :uploading_poster, :boolean, required: true
   attr :audio_track_form, :map, default: nil
@@ -1783,19 +1789,11 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
   attr :myself, :any, required: true
 
   defp options_tab(assigns) do
-    pending = Map.get(assigns.video || %{}, :pending_media, %{})
-
-    assigns =
-      assign(assigns,
-        generated_media: pending,
-        preparing: assigns.video.status in ["uploading", "preparing"]
-      )
-
     assigns =
       assigns
       |> assign(
         :show_audio_tracks_section,
-        Map.get(pending, :audio_tracks, []) != [] or
+        assigns.media_rows.audio_tracks != [] or
           show_audio_tracks_section?(
             assigns.video,
             assigns.audio_track_form,
@@ -1805,8 +1803,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
       |> assign(
         :show_audio_descriptions_section,
         not match?(%{original: %{audio_only: true}}, assigns.video) and
-          (Map.get(assigns.video || %{}, :audio_description_drafts, []) != [] or
-             Map.get(pending, :audio_descriptions, []) != [] or
+          (assigns.media_rows.audio_descriptions != [] or
              show_audio_descriptions_section?(
                assigns.current_space,
                assigns.video,
@@ -1817,7 +1814,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
       )
       |> assign(
         :show_subtitles_section,
-        Map.get(pending, :subtitles, []) != [] or
+        assigns.media_rows.subtitles != [] or
           show_subtitles_section?(
             assigns.video,
             assigns.subtitle_form,
@@ -1843,9 +1840,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
       />
       <.audio_tracks_options_section
         :if={@show_audio_tracks_section}
-        tracks={@video.audio_tracks}
-        preparing={@preparing}
-        generated_tracks={Map.get(@generated_media, :audio_tracks, [])}
+        tracks={@media_rows.audio_tracks}
         current_space={@current_space}
         video_id={@video.id}
         audio_track_form={@audio_track_form}
@@ -1861,10 +1856,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
         generation_notice={@generation_notice}
         current_space={@current_space}
         video_id={@video.id}
-        tracks={Map.get(@video, :audio_descriptions, [])}
-        preparing={@preparing}
-        description_drafts={Map.get(@video, :audio_description_drafts, [])}
-        generated_tracks={Map.get(@generated_media, :audio_descriptions, [])}
+        tracks={@media_rows.audio_descriptions}
         audio_track_form={@audio_description_form}
         vtt_form={@audio_description_vtt_form}
         processing_uploaded_audio_track={
@@ -1876,9 +1868,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
       <.subtitles_options_section
         :if={@show_subtitles_section}
         video={@video}
-        subtitles={@video.subtitles || []}
-        preparing={@preparing}
-        generated_tracks={Map.get(@generated_media, :subtitles, [])}
+        subtitles={@media_rows.subtitles}
         subtitle_form={@subtitle_form}
         processing_uploaded_subtitle={@processing_uploaded_subtitle}
         uploads={@uploads}
@@ -2565,8 +2555,10 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
   attr :item, :map, required: true
   attr :kind, :atom, required: true
   attr :language_options, :list, required: true
+  attr :class, :list, required: true
+  slot :inner_block, required: true
 
-  defp generated_media_row(assigns) do
+  defp media_row(%{item: %{state: state}} = assigns) when state in [:queued, :processing] do
     ~H"""
     <div
       id={@item.id}
@@ -2590,6 +2582,12 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
         language_options={@language_options}
       />
     </div>
+    """
+  end
+
+  defp media_row(assigns) do
+    ~H"""
+    <div class={@class}>{render_slot(@inner_block)}</div>
     """
   end
 
@@ -3021,22 +3019,12 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
   attr :kind, :atom, default: :audio_track
   attr :vtt_form, :map, default: nil
   attr :tracks, :list, required: true
-  attr :generated_tracks, :list, default: []
-  attr :description_drafts, :list, default: []
-  attr :preparing, :boolean, required: true
   attr :audio_track_form, :map, default: nil
   attr :processing_uploaded_audio_track, :map, default: nil
   attr :uploads, :map, required: true
   attr :myself, :any, required: true
 
   defp audio_tracks_options_section(assigns) do
-    {tracks, pending_rows} = split_media_rows(assigns.tracks, assigns.preparing, "audio-language")
-
-    assigns =
-      assigns
-      |> assign(:tracks, tracks ++ assigns.description_drafts)
-      |> assign(:generated_tracks, pending_rows ++ assigns.generated_tracks)
-
     assigns = assign(assigns, :language_options, language_options())
     has_tracks = Enum.any?(assigns.tracks || [])
 
@@ -3083,14 +3071,17 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
         />
         <div
           :if={
-            is_nil(@generation_notice) and !@has_tracks and @generated_tracks == [] and
+            is_nil(@generation_notice) and !@has_tracks and
               is_nil(@audio_track_form) and !@processing_uploaded_audio_track
           }
           class="h-1"
         >
         </div>
-        <div
+        <.media_row
           :for={track <- @tracks}
+          item={track}
+          kind={@kind}
+          language_options={@language_options}
           class={[
             "relative w-full flex items-center",
             processing_audio_track?(@processing_uploaded_audio_track, track) && "pointer-events-none"
@@ -3167,14 +3158,8 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
               />
             </form>
           </.media_file_menu>
-        </div>
+        </.media_row>
 
-        <.generated_media_row
-          :for={track <- @generated_tracks}
-          item={track}
-          kind={@kind}
-          language_options={@language_options}
-        />
         <.processing_audio_track_row
           :if={new_processing_media?(@processing_uploaded_audio_track)}
           track={@processing_uploaded_audio_track}
@@ -3265,20 +3250,55 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
     """
   end
 
-  defp split_media_rows(items, preparing, prefix) do
-    {pending, editable} =
-      Enum.split_with(items || [], &(preparing or Map.get(&1, :language_pending, false)))
+  # Keep a track in its existing position when a generated row becomes editable.
+  # Only current rows are rendered, so a skipped or removed output leaves no gap.
+  defp assign_media_rows(socket, video, same_embed?) do
+    previous =
+      if same_embed? and socket.assigns.video.flow[:id] == video.flow[:id],
+        do: socket.assigns.media_rows,
+        else: %{}
+
+    pending = Map.get(video, :pending_media, %{})
+    preparing = video.status in ["uploading", "preparing"]
 
     rows =
-      Enum.map(pending, &Map.merge(&1, %{id: "generated-#{prefix}-#{&1.id}", state: :processing}))
+      for kind <- [:audio_tracks, :audio_descriptions, :subtitles], into: %{} do
+        tracks = Enum.map(Map.get(video, kind) || [], &media_track(&1, kind, preparing))
 
-    {editable, rows}
+        drafts =
+          if kind == :audio_descriptions,
+            do: Map.get(video, :audio_description_drafts, []),
+            else: []
+
+        items = tracks ++ drafts ++ Map.get(pending, kind, [])
+        {kind, keep_media_order(items, Map.get(previous, kind, []))}
+      end
+
+    assign(socket, :media_rows, rows)
   end
+
+  defp media_track(track, kind, preparing) do
+    if preparing or Map.get(track, :language_pending, false) do
+      prefix = if kind == :subtitles, do: "subtitle", else: "audio-language"
+      Map.merge(track, %{id: "generated-#{prefix}-#{track.id}", state: :processing})
+    else
+      track
+    end
+  end
+
+  defp keep_media_order(items, []), do: items
+
+  defp keep_media_order(items, previous) do
+    positions = previous |> Enum.with_index() |> Map.new(fn {row, i} -> {media_key(row), i} end)
+    Enum.sort_by(items, &Map.get(positions, media_key(&1), :new))
+  end
+
+  defp media_key(%{default: true}), do: :original_audio
+  defp media_key(%{filename: filename}) when is_binary(filename), do: {:audio, filename}
+  defp media_key(row), do: {row.language, Map.get(row, :sdh, false)}
 
   attr :video, :map, required: true
   attr :subtitles, :list, required: true
-  attr :preparing, :boolean, required: true
-  attr :generated_tracks, :list, default: []
   attr :subtitle_form, :map, default: nil
   attr :processing_uploaded_subtitle, :map, default: nil
   attr :uploads, :map, required: true
@@ -3286,15 +3306,14 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
   attr :myself, :any, required: true
 
   defp subtitles_options_section(assigns) do
-    {subtitles, pending_rows} = split_media_rows(assigns.subtitles, assigns.preparing, "subtitle")
-
     assigns =
       assign(assigns,
-        subtitles: subtitles,
-        generated_tracks: pending_rows ++ assigns.generated_tracks,
         language_options: language_options(),
-        source: unless(assigns.preparing, do: original_subtitle(assigns.video)),
-        has_subtitles: subtitles != []
+        source:
+          unless(assigns.video.status in ["uploading", "preparing"],
+            do: original_subtitle(assigns.video)
+          ),
+        has_subtitles: assigns.subtitles != []
       )
 
     ~H"""
@@ -3303,14 +3322,17 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
       <div class="p-3 space-y-2 text-sm text-stone-400">
         <div
           :if={
-            !@has_subtitles and @generated_tracks == [] and is_nil(@subtitle_form) and
+            !@has_subtitles and is_nil(@subtitle_form) and
               !@processing_uploaded_subtitle
           }
           class="h-1"
         >
         </div>
-        <div
+        <.media_row
           :for={subtitle <- @subtitles}
+          item={subtitle}
+          kind={:subtitle}
+          language_options={@language_options}
           class={[
             "relative w-full flex items-center",
             processing_subtitle?(@processing_uploaded_subtitle, subtitle) && "pointer-events-none"
@@ -3359,14 +3381,8 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
               <.live_file_input upload={@uploads.subtitle_file} class="absolute inset-0 opacity-0" />
             </form>
           </.media_file_menu>
-        </div>
+        </.media_row>
 
-        <.generated_media_row
-          :for={track <- @generated_tracks}
-          item={track}
-          kind={:subtitle}
-          language_options={@language_options}
-        />
         <.processing_subtitle_row
           :if={new_processing_media?(@processing_uploaded_subtitle)}
           subtitle={@processing_uploaded_subtitle}
@@ -3401,7 +3417,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
               disabled={
                 blank_to_nil(@subtitle_form.language) == nil or
                   Enum.any?(
-                    @subtitles ++ @generated_tracks,
+                    @subtitles,
                     &(&1.language == @subtitle_form.language and not Map.get(&1, :sdh, false))
                   )
               }
@@ -4188,7 +4204,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
   defp new_processing_media?(_), do: false
 
   defp show_audio_tracks_section?(video, form, processing_upload?) do
-    (video && (video.audio_tracks != [] or video_status_ready?(video.status))) || not is_nil(form) ||
+    (video && video_status_ready?(video.status)) || not is_nil(form) ||
       processing_upload?
   end
 
@@ -4200,7 +4216,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
   end
 
   defp show_subtitles_section?(video, form, processing_upload?) do
-    (video && (video.subtitles != [] or video_status_ready?(video.status))) || not is_nil(form) ||
+    (video && video_status_ready?(video.status)) || not is_nil(form) ||
       processing_upload?
   end
 
