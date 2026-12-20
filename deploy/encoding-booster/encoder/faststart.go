@@ -75,7 +75,7 @@ func uploadFaststartVideo(ctx context.Context, writer http.ResponseWriter, args 
 	capacity = min(capacity, int64(512*1024*1024))
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
-	nextHeartbeat := time.Now().Add(multipartHeartbeatInterval)
+	nextHeartbeat := time.Now().Add(videoProgressInterval)
 	var workErr error
 encoding:
 	for {
@@ -90,13 +90,13 @@ encoding:
 				break encoding
 			}
 			if time.Now().After(nextHeartbeat) {
-				if err := writeUploadEvent(encoder, flusher, uploadEvent{Status: "encoding", Metrics: recent.progressSnapshot()}); err != nil {
+				if err := writeUploadEvent(encoder, flusher, multipartHeartbeat{video: recent}.event(0)); err != nil {
 					workErr = err
 					cancel()
 					<-done
 					break encoding
 				}
-				nextHeartbeat = time.Now().Add(multipartHeartbeatInterval)
+				nextHeartbeat = time.Now().Add(videoProgressInterval)
 			}
 		case <-ctx.Done():
 			workErr = ctx.Err()
@@ -127,7 +127,7 @@ encoding:
 		return
 	}
 	encodingMS := time.Since(started).Milliseconds()
-	bytes, parts, err := streamToMultipartUploadWithEvents(ctx, output, upload, encoder, flusher, multipartHeartbeatInterval)
+	bytes, parts, err := streamToMultipartUploadWithEvents(ctx, output, upload, encoder, flusher, multipartHeartbeat{interval: multipartHeartbeatInterval})
 	if err != nil {
 		fail("completed video upload failed")
 		return

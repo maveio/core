@@ -11,6 +11,7 @@ defmodule MaveCore.Flow.ProgressReporter do
   alias MaveCore.Repo
 
   @default_interval_ms 5_000
+  @video_interval_ms 2_000
   @default_min_percent_delta 1.0
 
   def start_link(opts) when is_list(opts) do
@@ -37,7 +38,7 @@ defmodule MaveCore.Flow.ProgressReporter do
       step_run_id: Keyword.fetch!(opts, :step_run_id),
       step_id: Keyword.fetch!(opts, :step_id),
       step_type: Keyword.fetch!(opts, :step_type),
-      interval_ms: configured_interval_ms(),
+      interval_ms: configured_interval_ms(Keyword.fetch!(opts, :step_type)),
       min_percent_delta: configured_min_percent_delta(),
       latest: nil,
       last_flushed_at_ms: nil,
@@ -300,11 +301,16 @@ defmodule MaveCore.Flow.ProgressReporter do
     ArgumentError -> nil
   end
 
-  defp configured_interval_ms do
+  defp configured_interval_ms(step_type) do
+    default =
+      if step_type in ["media.transcode_video", "media.transcode_h264_ladder"],
+        do: @video_interval_ms,
+        else: @default_interval_ms
+
     :mave_core
     |> Application.get_env(:flow_progress_reporter, [])
-    |> Keyword.get(:interval_ms, @default_interval_ms)
-    |> normalize_positive_integer(@default_interval_ms)
+    |> Keyword.get(:interval_ms, default)
+    |> normalize_positive_integer(default)
   end
 
   defp configured_min_percent_delta do

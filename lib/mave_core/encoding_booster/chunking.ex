@@ -34,7 +34,7 @@ defmodule MaveCore.EncodingBooster.Chunking do
       when is_binary(final_key) and is_list(options) and is_integer(index) and index >= 0 do
     fingerprint =
       options
-      |> Keyword.drop([:input_referer, :on_chunk])
+      |> Keyword.drop([:input_referer, :on_chunk, :on_encoded_ms])
       |> :erlang.term_to_binary()
       |> then(&:crypto.hash(:sha256, &1))
       |> Base.url_encode64(padding: false)

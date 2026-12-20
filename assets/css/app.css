@@ -176,7 +176,7 @@
 /* Interpolate between encoder reports without advancing past the latest value. */
 @media (prefers-reduced-motion: no-preference) {
   .encoding-row[data-phase="encoding"] .progress-fill {
-    transition: width 5s cubic-bezier(.2, .35, .65, 1);
+    transition: width 2s linear;
   }
 
   .encoding-row[data-phase="packaging"] .progress-fill {

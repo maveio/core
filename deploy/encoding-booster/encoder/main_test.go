@@ -513,12 +513,22 @@ func TestMultipartStorageFlushesStartedEventAndHeartbeatsWhileWaitingForOutput(t
 }
 
 func TestEncodeHandlerFlushesStartedEventBeforeFFmpegProducesOutput(t *testing.T) {
+	t.Run("streaming", func(t *testing.T) { testEncodingProgress(t, 0) })
+	t.Run("faststart", func(t *testing.T) { testEncodingProgress(t, 60) })
+}
+
+func testEncodingProgress(t *testing.T, maxDuration int) {
 	ffmpegDir := t.TempDir()
 	ffmpegPath := filepath.Join(ffmpegDir, "ffmpeg")
 	ffmpegScript := `#!/bin/sh
-sleep 1
+printf 'out_time_us=2500000\nprogress=continue\n' >&2
+sleep 2
 for arg do output="$arg"; done
-printf encoded-media > "$output"
+if [ "$output" = "pipe:1" ]; then
+  printf encoded-media
+else
+  printf encoded-media > "$output"
+fi
 printf 'frame=1\nprogress=end\n' >&2
 `
 	if err := os.WriteFile(ffmpegPath, []byte(ffmpegScript), 0o700); err != nil {
@@ -547,7 +557,7 @@ printf 'frame=1\nprogress=end\n' >&2
 
 	payload, err := json.Marshal(encodeRequest{
 		InputURL:           "https://example.com/input.mp4",
-		MaxDurationSeconds: 60,
+		MaxDurationSeconds: maxDuration,
 		OutputUpload: &multipartUpload{
 			PartSizeBytes: 5 * 1024 * 1024,
 			PartURLs:      []string{storage.URL + "/object?partNumber=1&uploadId=test"},
@@ -559,7 +569,7 @@ printf 'frame=1\nprogress=end\n' >&2
 		t.Fatal(err)
 	}
 
-	handler := encodeHandler(3*time.Second, "heartbeat-test", "cpu", "", requestSlots(0), newActivityTracker())
+	handler := encodeHandler(5*time.Second, "heartbeat-test", "cpu", "", requestSlots(0), newActivityTracker())
 	request := httptest.NewRequest(http.MethodPost, "/encode", bytes.NewReader(payload))
 	response := newSynchronizedResponseRecorder()
 	done := make(chan struct{})
@@ -584,6 +594,9 @@ printf 'frame=1\nprogress=end\n' >&2
 	}
 	if response.statusCode() != http.StatusOK {
 		t.Fatalf("unexpected response status: %d", response.statusCode())
+	}
+	if body, _, _ := strings.Cut(response.bodyString(), `"uploaded_bytes"`); !strings.Contains(body, `"out_time_us":"2500000"`) {
+		t.Fatalf("missing progress before first uploaded part: %s", body)
 	}
 	if body := response.bodyString(); !strings.Contains(body, `"status":"completed"`) {
 		t.Fatalf("expected completed event, got %q", body)
