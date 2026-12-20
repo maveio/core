@@ -333,25 +333,28 @@ defmodule MaveCoreWeb.DashboardComponents.States do
       <.progress_bar progress={100} />
   """
   attr :progress, :integer, default: 0
+  attr :label, :string, default: nil
   attr :size, :string, values: ~w(sm md), default: "sm"
   attr :class, :string, default: nil
 
   def progress_bar(assigns) do
     ~H"""
-    <div class={[
-      "w-full rounded-full bg-black/15",
-      @size == "sm" && "h-0.5",
-      @size == "md" && "h-1",
-      @class
-    ]}>
+    <div
+      role={@label && "progressbar"}
+      aria-label={@label}
+      aria-valuenow={@label && @progress}
+      class={[
+        "w-full rounded-full bg-black/15",
+        @size == "sm" && "h-0.5",
+        @size == "md" && "h-1",
+        @class
+      ]}
+    >
       <div
-        class={[
-          "relative h-full rounded-full bg-blue-600 transition-all ease-out duration-125",
-          @progress == 0 && "hidden"
-        ]}
+        class="progress-fill relative h-full rounded-full bg-blue-600 motion-safe:transition-[width] ease-out duration-125"
         style={"width: #{@progress}%;"}
       >
-        <div class="absolute right-0 animate-pulse transform-gpu">
+        <div :if={@progress > 0} class="absolute right-0 motion-safe:animate-pulse transform-gpu">
           <div class="absolute w-0.5 h-0.5 bg-blue-100 blur-sm"></div>
           <div class="absolute w-0.5 h-0.5 bg-blue-100 blur-md"></div>
           <div class="absolute w-0.5 h-0.5 bg-blue-100 blur-lg"></div>

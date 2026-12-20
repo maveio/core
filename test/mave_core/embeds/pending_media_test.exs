@@ -50,6 +50,39 @@ defmodule MaveCore.Embeds.PendingMediaTest do
     assert Enum.map(pending.subtitles, & &1.language) == ["nl", "en"]
   end
 
+  test "only generated subtitle variants wait for persistence, including translations" do
+    run = run()
+
+    steps =
+      for {type, language, variants} <- [
+            {"ai.transcribe_audio", "nl", [false, true]},
+            {"ai.translate_subtitles", "fr", [false]},
+            {"ai.translate_subtitles", "de", []}
+          ] do
+        tracks = for sdh <- variants, do: %{"language" => language, "sdh" => sdh}
+
+        %StepRun{
+          id: language,
+          step_id: language,
+          step_type: type,
+          status: "succeeded",
+          output: %{"status" => "ok", "language" => language, "subtitles" => tracks}
+        }
+      end
+
+    run = %{run | step_runs: steps, input: Map.put(run.input, "subtitle_sounds_enabled", true)}
+    current = %{video_status: "playable", subtitles: [%{language: "nl", sdh: false}]}
+
+    assert [
+             %{language: "nl", sdh: true, state: :processing},
+             %{language: "fr", state: :processing} = french
+           ] =
+             PendingMedia.for_run(run, 1, current).subtitles
+
+    refute Map.get(french, :sdh, false)
+    assert PendingMedia.for_run(%{run | status: "failed"}, 1, current).subtitles == []
+  end
+
   test "does not show AD when the run did not request it" do
     run = run()
 

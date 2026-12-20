@@ -31,6 +31,11 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
   @hls_packaging_phase_start_progress 85
 
   @impl true
+  def update(%{dismiss_encoding: id}, socket) do
+    rows = Enum.reject(socket.assigns.encoding, &(&1.id == id and &1.progress == 100))
+    {:ok, assign(socket, :encoding, rows)}
+  end
+
   def update(%{audio_render: {id, status}}, socket) do
     with %{revision: {_, %{"render_id" => ^id}}} = editor <- socket.assigns[:subtitle_editor],
          {:ok, saved} <-
@@ -67,6 +72,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
 
     socket =
       socket
+      |> assign_renditions(assigns.video)
       |> maybe_allow_poster_upload()
       |> maybe_allow_audio_track_upload()
       |> maybe_allow_audio_description_upload()
@@ -1049,6 +1055,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
             <.info_tab
               :if={@current_tab == :info}
               video={@video}
+              renditions={@info_renditions}
               show_flow_info={@show_flow_info}
               show_flow_details={@show_flow_details}
               myself={@myself}
@@ -1077,7 +1084,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
         <:footer>
           <.encoding_section
             :if={!match?(%{original: %{audio_only: true}}, @video)}
-            renditions={@video.renditions}
+            encoding={@encoding}
           />
           <.publish_button has_changes={@has_changes} myself={@myself} />
           <.tab_navigation current_tab={@current_tab} myself={@myself} />
@@ -1439,6 +1446,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
   end
 
   attr :video, :map, required: true
+  attr :renditions, :list, required: true
   attr :show_flow_info, :boolean, required: true
   attr :show_flow_details, :boolean, required: true
   attr :myself, :any, required: true
@@ -1502,7 +1510,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
 
       <.renditions_section
         audio_only={@video.original.audio_only}
-        renditions={@video.renditions}
+        renditions={@renditions}
         audio_tracks={@video.audio_tracks}
         audio_descriptions={Map.get(@video, :audio_descriptions, [])}
         subtitles={@video.subtitles}
@@ -1776,7 +1784,12 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
 
   defp options_tab(assigns) do
     pending = Map.get(assigns.video || %{}, :pending_media, %{})
-    assigns = assign(assigns, :generated_media, pending)
+
+    assigns =
+      assign(assigns,
+        generated_media: pending,
+        preparing: assigns.video.status in ["uploading", "preparing"]
+      )
 
     assigns =
       assigns
@@ -1831,6 +1844,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
       <.audio_tracks_options_section
         :if={@show_audio_tracks_section}
         tracks={@video.audio_tracks}
+        preparing={@preparing}
         generated_tracks={Map.get(@generated_media, :audio_tracks, [])}
         current_space={@current_space}
         video_id={@video.id}
@@ -1848,6 +1862,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
         current_space={@current_space}
         video_id={@video.id}
         tracks={Map.get(@video, :audio_descriptions, [])}
+        preparing={@preparing}
         description_drafts={Map.get(@video, :audio_description_drafts, [])}
         generated_tracks={Map.get(@generated_media, :audio_descriptions, [])}
         audio_track_form={@audio_description_form}
@@ -1862,6 +1877,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
         :if={@show_subtitles_section}
         video={@video}
         subtitles={@video.subtitles || []}
+        preparing={@preparing}
         generated_tracks={Map.get(@generated_media, :subtitles, [])}
         subtitle_form={@subtitle_form}
         processing_uploaded_subtitle={@processing_uploaded_subtitle}
@@ -3007,25 +3023,19 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
   attr :tracks, :list, required: true
   attr :generated_tracks, :list, default: []
   attr :description_drafts, :list, default: []
+  attr :preparing, :boolean, required: true
   attr :audio_track_form, :map, default: nil
   attr :processing_uploaded_audio_track, :map, default: nil
   attr :uploads, :map, required: true
   attr :myself, :any, required: true
 
   defp audio_tracks_options_section(assigns) do
-    {pending_tracks, tracks} =
-      Enum.split_with(assigns.tracks || [], &Map.get(&1, :language_pending, false))
-
-    pending_rows =
-      Enum.map(
-        pending_tracks,
-        &Map.merge(&1, %{id: "generated-audio-language-#{&1.id}", state: :processing})
-      )
+    {tracks, pending_rows} = split_media_rows(assigns.tracks, assigns.preparing, "audio-language")
 
     assigns =
       assigns
       |> assign(:tracks, tracks ++ assigns.description_drafts)
-      |> assign(:generated_tracks, assigns.generated_tracks ++ pending_rows)
+      |> assign(:generated_tracks, pending_rows ++ assigns.generated_tracks)
 
     assigns = assign(assigns, :language_options, language_options())
     has_tracks = Enum.any?(assigns.tracks || [])
@@ -3255,8 +3265,19 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
     """
   end
 
+  defp split_media_rows(items, preparing, prefix) do
+    {pending, editable} =
+      Enum.split_with(items || [], &(preparing or Map.get(&1, :language_pending, false)))
+
+    rows =
+      Enum.map(pending, &Map.merge(&1, %{id: "generated-#{prefix}-#{&1.id}", state: :processing}))
+
+    {editable, rows}
+  end
+
   attr :video, :map, required: true
   attr :subtitles, :list, required: true
+  attr :preparing, :boolean, required: true
   attr :generated_tracks, :list, default: []
   attr :subtitle_form, :map, default: nil
   attr :processing_uploaded_subtitle, :map, default: nil
@@ -3265,10 +3286,16 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
   attr :myself, :any, required: true
 
   defp subtitles_options_section(assigns) do
-    assigns = assign(assigns, :language_options, language_options())
-    assigns = assign(assigns, :source, original_subtitle(assigns.video))
-    has_subtitles = Enum.any?(assigns.subtitles || [])
-    assigns = assign(assigns, :has_subtitles, has_subtitles)
+    {subtitles, pending_rows} = split_media_rows(assigns.subtitles, assigns.preparing, "subtitle")
+
+    assigns =
+      assign(assigns,
+        subtitles: subtitles,
+        generated_tracks: pending_rows ++ assigns.generated_tracks,
+        language_options: language_options(),
+        source: unless(assigns.preparing, do: original_subtitle(assigns.video)),
+        has_subtitles: subtitles != []
+      )
 
     ~H"""
     <div>
@@ -3476,8 +3503,8 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
                 :for={group <- renditions_for_images(grouped)}
                 class="flex items-center pl-3.5 pr-2 py-1.5"
               >
-                <% {{type, progress, status}, renditions} = group %>
-                <.rendition_led progress={progress} status={status} />
+                <% {type, renditions} = group %>
+                <.rendition_led status={grouped_status(renditions)} />
                 <div class="w-full text-sm text-stone-500 mb-0.5 h-[1.225rem]">
                   {image_type_label(type)}
                 </div>
@@ -3495,7 +3522,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
                 end %>
               <%= for row <- rows do %>
                 <div class="flex items-center pl-3.5 pr-2 py-1.5">
-                  <.rendition_led progress={row.progress} status={row.status} />
+                  <.rendition_led status={row.status} />
                   <%= if row.size do %>
                     <div class="w-10 text-center bg-stone-800 rounded text-xs text-stone-600/80 ring-1 ring-inset ring-stone-700/50 shadow px-1 py-[0.05rem] mr-1">
                       {row.size}
@@ -3532,8 +3559,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
     """
   end
 
-  attr :progress, :integer, required: true
-  attr :status, :string, default: nil
+  attr :status, :string, required: true
 
   defp rendition_led(%{status: "failed"} = assigns) do
     ~H"""
@@ -3541,17 +3567,17 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
     """
   end
 
-  defp rendition_led(%{progress: 100} = assigns) do
+  defp rendition_led(%{status: "succeeded"} = assigns) do
     ~H"""
     <div class="w-2 h-2 rounded-full bg-gradient-to-b from-green-400 to-green-600 mr-2.5 flex-none">
     </div>
     """
   end
 
-  defp rendition_led(%{progress: p} = assigns) when is_integer(p) and p > 0 do
+  defp rendition_led(%{status: "executing"} = assigns) do
     ~H"""
     <div class="relative w-2 h-2 rounded-full bg-stone-900 ring-1 ring-stone-700/60 mr-2.5 flex-none">
-      <div class="absolute -top-0.5 -left-0.5 w-[0.75rem] h-[0.75rem] ring-[0.1rem] ring-inset ring-blue-600 rounded-full flex-none animate-spin">
+      <div class="absolute -top-0.5 -left-0.5 w-[0.75rem] h-[0.75rem] ring-[0.1rem] ring-inset ring-blue-600 rounded-full flex-none animate-spin motion-reduce:animate-none">
         <div class="w-[0.4rem] h-[0.4rem] bg-gradient-to-t from-stone-900 border-b-2 border-stone-900">
         </div>
       </div>
@@ -3612,24 +3638,76 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
     """
   end
 
-  attr :renditions, :list, required: true
+  defp assign_renditions(socket, video) do
+    {previous, active_ids} =
+      if video.flow && get_in(socket.assigns, [:video, :flow, :id]) == video.flow.id do
+        encoding = Map.new(socket.assigns.encoding, &{{&1.codec_key, &1.size_key}, &1})
+
+        active =
+          for row <- socket.assigns.info_renditions,
+              active_rendition?(row),
+              into: MapSet.new(),
+              do: row.id
+
+        {encoding, active}
+      else
+        {%{}, MapSet.new()}
+      end
+
+    # A running step may temporarily return to the queue. Keep its indicator
+    # spinning without changing the reported progress or the actual job state.
+    info_renditions =
+      Enum.map(video.renditions, fn row ->
+        if row.status in ["queued", "scheduled"] and MapSet.member?(active_ids, row.id),
+          do: %{row | status: "executing"},
+          else: row
+      end)
+
+    rows =
+      for %{type: "video", container: "hls"} = row <- video.renditions,
+          prior = previous[{row.codec_key, row.size_key}] || :new,
+          row.progress != 100 or prior != :new do
+        encoding_row(socket, row, prior)
+      end
+
+    assign(socket, encoding: rows, info_renditions: info_renditions)
+  end
+
+  # Finished outputs replace planned steps and have different IDs. Keep the
+  # existing bar mounted long enough to reach 100% before collapsing the row.
+  defp encoding_row(socket, %{progress: 100}, prior) do
+    if prior.progress != 100 do
+      Phoenix.LiveView.send_update_after(
+        __MODULE__,
+        [id: socket.assigns.id, dismiss_encoding: prior.id],
+        850
+      )
+    end
+
+    %{prior | progress: 100, status: "succeeded"}
+  end
+
+  defp encoding_row(
+         _,
+         %{id: id, status: "executing"} = row,
+         %{id: id, status: "executing"} = prior
+       ) do
+    if prior.progress > row.progress, do: prior, else: row
+  end
+
+  defp encoding_row(_, row, _prior), do: row
+
+  attr :encoding, :list, required: true
 
   defp encoding_section(assigns) do
-    assigns =
-      assign(
-        assigns,
-        :encoding,
-        Enum.filter(assigns.renditions, fn rendition ->
-          rendition.progress != 100 and rendition.type == "video" and rendition.container == "hls"
-        end)
-      )
-
     ~H"""
     <div :if={@encoding != []}>
       <div
         :for={rendition <- @encoding}
         id={"rendition_#{rendition.id}"}
-        class="h-[calc(4rem+1px)] overflow-hidden px-3.5 pt-3.5 pb-3 border-t border-stone-800"
+        data-phase={Map.get(rendition, :phase)}
+        data-complete={rendition.progress == 100}
+        class="encoding-row h-[calc(4rem+1px)] overflow-hidden px-3.5 pt-3.5 pb-3 border-t border-stone-800"
       >
         <div class="flex items-center">
           <div class="mr-2">
@@ -3639,18 +3717,18 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
                 rendition.status == "failed" ->
                   "rendition-status-failed bg-red-500/70 ring-1 ring-inset ring-red-400/60"
 
+                rendition.progress == 100 ->
+                  "bg-green-500"
+
                 rendition.progress == 0 || is_nil(rendition.progress) ->
                   "bg-black/15 ring-1 ring-inset ring-stone-800"
 
                 true ->
-                  "border border-stone-600/80 animate-spin"
+                  "border border-stone-600/80 animate-spin motion-reduce:animate-none"
               end
             ]}>
               <div
-                :if={
-                  rendition.status != "failed" && rendition.progress != 0 &&
-                    !is_nil(rendition.progress)
-                }
+                :if={rendition.status != "failed" && rendition.progress not in [nil, 0, 100]}
                 class="rendition-activity-notch w-1 h-0.5 bg-stone-900"
               >
               </div>
@@ -3669,13 +3747,18 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
             {rendition.size}
           </div>
         </div>
-        <.progress_bar progress={rendition.progress || 0} class="my-2.5" />
+        <.progress_bar
+          progress={rendition.progress || 0}
+          label={"#{encoding_status_label(rendition)} #{rendition.codec} #{rendition.size}"}
+          class="my-2.5"
+        />
       </div>
     </div>
     """
   end
 
   defp encoding_status_label(%{status: "failed"}), do: gettext("Failed")
+  defp encoding_status_label(%{progress: 100}), do: gettext("Ready")
 
   defp encoding_status_label(%{phase: "packaging"}), do: gettext("Packaging")
   defp encoding_status_label(%{phase: "encoding"}), do: gettext("Encoding")
@@ -3836,7 +3919,6 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
   defp grouped_rows_for("audio", renditions) do
     [
       %{
-        progress: grouped_progress(renditions),
         status: grouped_status(renditions),
         size: nil,
         label: gettext("Original"),
@@ -3857,7 +3939,6 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
     |> Enum.sort_by(fn {size_key, _group} -> size_index(size_key) end)
     |> Enum.map(fn {_size_key, grouped} ->
       %{
-        progress: grouped_progress(grouped),
         status: grouped_status(grouped),
         size: grouped |> List.first() |> Map.get(:size),
         label: nil,
@@ -3866,21 +3947,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
     end)
   end
 
-  defp grouped_progress(renditions) do
-    cond do
-      Enum.all?(renditions, &completed_rendition?/1) ->
-        100
-
-      Enum.any?(renditions, &active_rendition?/1) ->
-        renditions
-        |> Enum.map(&Map.get(&1, :progress))
-        |> Enum.filter(&(is_integer(&1) and &1 > 0 and &1 < 100))
-        |> Enum.max(fn -> 50 end)
-
-      true ->
-        0
-    end
-  end
+  defp grouped_status([]), do: "queued"
 
   defp grouped_status(renditions) do
     cond do
@@ -3891,13 +3958,15 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
     end
   end
 
-  defp completed_rendition?(rendition), do: Map.get(rendition, :progress) == 100
+  defp completed_rendition?(rendition) do
+    rendition.progress == 100 and rendition.status == "succeeded"
+  end
 
   defp active_rendition?(rendition) do
     progress = Map.get(rendition, :progress)
 
     Map.get(rendition, :status) == "executing" ||
-      (is_integer(progress) and progress > 0 and progress < 100)
+      (is_integer(progress) and progress > 0)
   end
 
   defp audio_group_rows(audio_tracks, renditions, audio_descriptions) do
@@ -3926,8 +3995,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
         label = Map.get(track, :label) || gettext("Audio track")
 
         %{
-          progress: audio_track_progress(audio_renditions),
-          status: audio_track_status(audio_renditions),
+          status: grouped_status(audio_renditions),
           size: nil,
           label: label,
           badges:
@@ -3943,7 +4011,6 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
     rows ++
       Enum.map(audio_descriptions, fn description ->
         %{
-          progress: 100,
           status: "succeeded",
           size: nil,
           label: audio_description_info_label(description.label),
@@ -3973,8 +4040,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
 
         {key,
          %{
-           progress: rendition.progress,
-           status: rendition.status,
+           status: grouped_status([rendition]),
            size: nil,
            label: Map.get(rendition, :label) || gettext("Subtitles"),
            badges: [Map.get(rendition, :container_label) || "VTT"]
@@ -3989,7 +4055,6 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
       label = Map.get(subtitle, :label) || Languages.spoken_language(language) || language
 
       Map.put(rows, {language || Map.get(subtitle, :id), Map.get(subtitle, :sdh, false)}, %{
-        progress: 100,
         status: "succeeded",
         size: nil,
         label: label || gettext("Subtitles"),
@@ -4010,15 +4075,6 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
   end
 
   defp audio_track_format(_track), do: nil
-
-  defp audio_track_progress([]), do: nil
-
-  defp audio_track_progress(renditions),
-    do: renditions |> Enum.map(& &1.progress) |> Enum.max(fn -> 100 end)
-
-  defp audio_track_status(renditions) do
-    if Enum.any?(renditions, &(&1.status == "failed")), do: "failed", else: nil
-  end
 
   @preferred_media_languages ~w(nl en fr de es it pt da fi no sv pl cs el ro uk)
   defp original_subtitle(video) do
@@ -4132,7 +4188,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
   defp new_processing_media?(_), do: false
 
   defp show_audio_tracks_section?(video, form, processing_upload?) do
-    (video && video_status_ready?(Map.get(video, :status))) || not is_nil(form) ||
+    (video && (video.audio_tracks != [] or video_status_ready?(video.status))) || not is_nil(form) ||
       processing_upload?
   end
 
@@ -4144,7 +4200,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
   end
 
   defp show_subtitles_section?(video, form, processing_upload?) do
-    (video && video_status_ready?(Map.get(video, :status))) || not is_nil(form) ||
+    (video && (video.subtitles != [] or video_status_ready?(video.status))) || not is_nil(form) ||
       processing_upload?
   end
 
@@ -4549,18 +4605,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
   defp renditions_for_images(renditions) do
     renditions
     |> Enum.group_by(&Map.get(&1, :type))
-    |> Enum.map(fn {type, grouped} ->
-      {progress, status} = image_group_state(grouped)
-      {{type, progress, status}, grouped}
-    end)
-    |> Enum.sort_by(fn {{type, _progress, _status}, _group} -> image_type_index(type) end)
-  end
-
-  defp image_group_state(renditions) do
-    case Enum.find(renditions, &(Map.get(&1, :codec) == "JPG")) do
-      nil -> {grouped_progress(renditions), grouped_status(renditions)}
-      rendition -> {Map.get(rendition, :progress), Map.get(rendition, :status)}
-    end
+    |> Enum.sort_by(fn {type, _group} -> image_type_index(type) end)
   end
 
   defp image_badges(renditions) do
