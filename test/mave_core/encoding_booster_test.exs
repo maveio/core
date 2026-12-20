@@ -352,6 +352,8 @@ defmodule MaveCore.EncodingBoosterTest do
 
       body =
         [
+          Jason.encode!(%{"status" => "encoding", "metrics" => %{"out_time_us" => "N/A"}}),
+          Jason.encode!(%{"status" => "encoding", "metrics" => %{"out_time_us" => "2500000"}}),
           Jason.encode!(%{"status" => "uploading", "uploaded_bytes" => 128}),
           Jason.encode!(%{
             "status" => "completed",
@@ -381,9 +383,12 @@ defmodule MaveCore.EncodingBoosterTest do
                "https://source.example/video.mp4",
                output_upload,
                width: 1280,
+               on_encoded_ms: fn ms -> send(owner, {:encoded_ms, ms}) end,
                on_chunk: fn bytes -> send(owner, {:direct_upload_bytes, bytes}) end
              )
 
+    assert_received {:encoded_ms, 2500}
+    refute_received {:encoded_ms, _}
     assert_received {:direct_upload_bytes, 128}
     assert_received {:direct_upload_bytes, 256}
   end

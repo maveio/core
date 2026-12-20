@@ -1066,23 +1066,26 @@ defmodule MaveCoreWeb.Live.Dashboard.Videos.ShowTest do
     row = "#rendition_pending-#{hls.id}"
     assert has_element?(view, row, "Queued")
 
+    main = update_rendition(view, space, video, main, status: "executing")
+    assert has_element?(view, row, "Encoding")
+    assert has_element?(view, ~s(#{row} [aria-valuenow="0"]))
+
     main =
       update_rendition(view, space, video, main,
-        status: "executing",
         execution_metadata: %{"progress" => %{"percent" => 60}}
       )
 
-    assert has_element?(view, ~s(#{row} [aria-valuenow="51"]))
+    assert has_element?(view, ~s(#{row} [aria-valuenow="60"]))
 
     main =
       update_rendition(view, space, video, main,
         execution_metadata: %{"progress" => %{"percent" => 30}}
       )
 
-    assert has_element?(view, ~s(#{row} [aria-valuenow="51"]))
+    assert has_element?(view, ~s(#{row} [aria-valuenow="60"]))
     update_rendition(view, space, video, main, completed_output("video", "h264", "mp4"))
     assert has_element?(view, row, "Packaging")
-    assert has_element?(view, ~s(#{row} [aria-valuenow="85"]))
+    assert has_element?(view, ~s(#{row} [aria-valuenow="100"]))
     update_rendition(view, space, video, hls, completed_output("video", "h264", "hls"))
     assert has_element?(view, ~s(#{row} [aria-valuenow="100"]))
     {:ok, reopened, _} = live(conn, "/videos/#{video.id}")

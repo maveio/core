@@ -1091,7 +1091,7 @@ func streamToMultipartUploadWithHeartbeat(
 		upload,
 		encoder,
 		flusher,
-		heartbeatInterval,
+		multipartHeartbeat{interval: heartbeatInterval},
 	)
 }
 
@@ -1107,13 +1107,33 @@ func startMultipartResponse(writer http.ResponseWriter) (*json.Encoder, http.Flu
 	return encoder, flusher, nil
 }
 
+const videoProgressInterval = time.Second
+
+type multipartHeartbeat struct {
+	interval time.Duration
+	video    *recentLog
+}
+
+func (heartbeat multipartHeartbeat) event(uploadedBytes int64) uploadEvent {
+	event := uploadEvent{Status: "uploading", UploadedBytes: uploadedBytes}
+	if heartbeat.video != nil {
+		if uploadedBytes == 0 {
+			event.Status = "encoding"
+		}
+		if value := heartbeat.video.progressSnapshot()["out_time_us"]; value != "" {
+			event.Metrics = map[string]string{"out_time_us": value}
+		}
+	}
+	return event
+}
+
 func streamToMultipartUploadWithEvents(
 	ctx context.Context,
 	reader io.Reader,
 	upload multipartUpload,
 	encoder *json.Encoder,
 	flusher http.Flusher,
-	heartbeatInterval time.Duration,
+	heartbeat multipartHeartbeat,
 ) (int64, []uploadedPart, error) {
 	parts := make([]uploadedPart, 0, len(upload.PartURLs))
 	buffer := make([]byte, upload.PartSizeBytes)
@@ -1127,7 +1147,7 @@ func streamToMultipartUploadWithEvents(
 			encoder,
 			flusher,
 			uploadedBytes,
-			heartbeatInterval,
+			heartbeat,
 		)
 		if bytesRead == 0 && errors.Is(readErr, io.EOF) {
 			break
@@ -1144,7 +1164,7 @@ func streamToMultipartUploadWithEvents(
 			encoder,
 			flusher,
 			uploadedBytes,
-			heartbeatInterval,
+			heartbeat,
 		)
 		if err != nil {
 			abortMultipartUploadBestEffort(upload.AbortURL)
@@ -1154,11 +1174,9 @@ func streamToMultipartUploadWithEvents(
 		partNumber := partIndex + 1
 		parts = append(parts, uploadedPart{PartNumber: partNumber, ETag: etag})
 		uploadedBytes += int64(bytesRead)
-		if err := writeUploadEvent(encoder, flusher, uploadEvent{
-			Status:        "uploading",
-			UploadedBytes: uploadedBytes,
-			PartNumber:    partNumber,
-		}); err != nil {
+		event := heartbeat.event(uploadedBytes)
+		event.PartNumber = partNumber
+		if err := writeUploadEvent(encoder, flusher, event); err != nil {
 			abortMultipartUploadBestEffort(upload.AbortURL)
 			return uploadedBytes, parts, err
 		}
@@ -1177,7 +1195,7 @@ func streamToMultipartUploadWithEvents(
 			encoder,
 			flusher,
 			uploadedBytes,
-			heartbeatInterval,
+			heartbeat,
 		)
 		if bytesRead > 0 || (err != nil && !errors.Is(err, io.EOF)) {
 			abortMultipartUploadBestEffort(upload.AbortURL)
@@ -1209,9 +1227,9 @@ func readMultipartPartWithHeartbeat(
 	encoder *json.Encoder,
 	flusher http.Flusher,
 	uploadedBytes int64,
-	heartbeatInterval time.Duration,
+	heartbeat multipartHeartbeat,
 ) (int, error) {
-	if heartbeatInterval <= 0 {
+	if heartbeat.interval <= 0 {
 		return io.ReadFull(reader, buffer)
 	}
 
@@ -1221,7 +1239,7 @@ func readMultipartPartWithHeartbeat(
 		result <- multipartReadResult{bytesRead: bytesRead, err: err}
 	}()
 
-	ticker := time.NewTicker(heartbeatInterval)
+	ticker := time.NewTicker(heartbeat.interval)
 	defer ticker.Stop()
 
 	for {
@@ -1230,10 +1248,7 @@ func readMultipartPartWithHeartbeat(
 			return readResult.bytesRead, readResult.err
 
 		case <-ticker.C:
-			if err := writeUploadEvent(encoder, flusher, uploadEvent{
-				Status:        "uploading",
-				UploadedBytes: uploadedBytes,
-			}); err != nil {
+			if err := writeUploadEvent(encoder, flusher, heartbeat.event(uploadedBytes)); err != nil {
 				return 0, err
 			}
 
@@ -1250,9 +1265,9 @@ func uploadMultipartPartWithHeartbeat(
 	encoder *json.Encoder,
 	flusher http.Flusher,
 	uploadedBytes int64,
-	heartbeatInterval time.Duration,
+	heartbeat multipartHeartbeat,
 ) (string, error) {
-	if heartbeatInterval <= 0 {
+	if heartbeat.interval <= 0 {
 		return uploadMultipartPart(ctx, partURL, body)
 	}
 
@@ -1262,7 +1277,7 @@ func uploadMultipartPartWithHeartbeat(
 		result <- multipartUploadPartResult{etag: etag, err: err}
 	}()
 
-	ticker := time.NewTicker(heartbeatInterval)
+	ticker := time.NewTicker(heartbeat.interval)
 	defer ticker.Stop()
 
 	for {
@@ -1271,10 +1286,7 @@ func uploadMultipartPartWithHeartbeat(
 			return uploadResult.etag, uploadResult.err
 
 		case <-ticker.C:
-			if err := writeUploadEvent(encoder, flusher, uploadEvent{
-				Status:        "uploading",
-				UploadedBytes: uploadedBytes,
-			}); err != nil {
+			if err := writeUploadEvent(encoder, flusher, heartbeat.event(uploadedBytes)); err != nil {
 				return "", err
 			}
 
@@ -3003,7 +3015,7 @@ func encodeMultipartAsset(
 		encoder,
 		flusher,
 		0,
-		multipartHeartbeatInterval,
+		multipartHeartbeat{interval: multipartHeartbeatInterval},
 	)
 	if bytesRead == 0 {
 		commandErr := command.Wait()
@@ -3020,7 +3032,7 @@ func encodeMultipartAsset(
 		upload,
 		encoder,
 		flusher,
-		multipartHeartbeatInterval,
+		multipartHeartbeat{interval: multipartHeartbeatInterval},
 	)
 	if uploadErr != nil {
 		_ = command.Process.Kill()
@@ -3232,6 +3244,10 @@ func encodeHandler(timeout time.Duration, instanceID string, backend string, bea
 			_, _ = writer.Write(body)
 			return
 		}
+		heartbeat := multipartHeartbeat{interval: multipartHeartbeatInterval}
+		if request.Operation == "video" {
+			heartbeat = multipartHeartbeat{interval: videoProgressInterval, video: recent}
+		}
 		var multipartEncoder *json.Encoder
 		var multipartFlusher http.Flusher
 		if request.OutputUpload != nil {
@@ -3253,7 +3269,7 @@ func encodeHandler(timeout time.Duration, instanceID string, backend string, bea
 				multipartEncoder,
 				multipartFlusher,
 				0,
-				multipartHeartbeatInterval,
+				heartbeat,
 			)
 		} else {
 			bytesRead, readErr = stdout.Read(buffer)
@@ -3301,7 +3317,7 @@ func encodeHandler(timeout time.Duration, instanceID string, backend string, bea
 				*request.OutputUpload,
 				multipartEncoder,
 				multipartFlusher,
-				multipartHeartbeatInterval,
+				heartbeat,
 			)
 			if uploadErr != nil {
 				cancel()

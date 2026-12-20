@@ -49,6 +49,8 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeH264LadderStepTest do
       owner = Keyword.fetch!(config, :owner)
       send(owner, {:encoding_booster_request, input_url, options})
 
+      if options[:on_encoded_ms], do: options[:on_encoded_ms].(500)
+
       if is_function(options[:on_chunk], 1) do
         options[:on_chunk].(2_048)
         options[:on_chunk].(1_024)
@@ -230,12 +232,16 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeH264LadderStepTest do
             "has_audio" => false
           }
         },
-        encoding_booster_dispatch: :direct
+        encoding_booster_dispatch: :direct,
+        progress_reporter: self()
       }
 
       assert {:ok, output, _artifacts} =
                MediaTranscodeH264LadderStep.run(step_definition, context)
 
+      assert_receive {:"$gen_cast", {:progress, %{"percent" => 10.0, "out_time_ms" => 500}}}
+      assert_receive {:"$gen_cast", {:progress, %{"percent" => 50.0, "out_time_ms" => 2500}}}
+      assert_receive {:"$gen_cast", {:progress, %{"percent" => 90.0, "out_time_ms" => 4500}}}
       assert output["encoding_booster_chunks"] == 3
       assert output["encoding_booster_instances"] == ["instance-test"]
 
@@ -914,7 +920,11 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeH264LadderStepTest do
                          "total_size_bytes" => 2_048
                        }}}
 
-      assert percent >= 1.0
+      assert_receive {:"$gen_cast",
+                      {:progress,
+                       %{"percent" => 50.0, "out_time_ms" => 500, "total_size_bytes" => 0}}}
+
+      assert percent == 50.0
       assert ratio > 0.0
       assert out_time_ms > 0
 

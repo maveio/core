@@ -376,7 +376,8 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeVideoStep do
          {:ok, encoding_profile} <- production_encoding_profile(context),
          options <-
            encoding_booster_options(input_url, encoding_profile)
-           |> Keyword.put(:on_chunk, encoding_booster_upload_progress(context)),
+           |> Keyword.put(:on_chunk, encoding_booster_upload_progress(context))
+           |> Keyword.put(:on_encoded_ms, encoding_booster_time_progress(context)),
          {:ok, session} <-
            context.storage_adapter.start_presigned_multipart_upload(
              context.bucket,
@@ -492,20 +493,44 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeVideoStep do
     |> maybe_add_encoding_booster_referer(input_url)
   end
 
-  defp encoding_booster_upload_progress(context) do
-    fn total_bytes ->
-      StepSupport.report_progress(context.progress_reporter, %{
-        "source" => "encoding_booster",
-        "executor" => "encoding_booster",
-        "status" => "encoding",
-        "stage" => "transcode",
-        "step_id" => context.step_id,
-        "codec" => context.codec,
-        "size" => context.size,
-        "container" => context.container,
-        "total_size_bytes" => total_bytes
-      })
+  defp encoding_booster_time_progress(context) do
+    total_ms = booster_duration_ms(context)
+
+    fn ms ->
+      if is_integer(total_ms) and total_ms > 0 do
+        ratio = min(ms / total_ms, 0.99)
+
+        report_booster_update(context, %{
+          "percent" => ratio * 100,
+          "ratio" => ratio,
+          "out_time_ms" => ms,
+          "total_ms" => total_ms
+        })
+      end
     end
+  end
+
+  defp encoding_booster_upload_progress(context) do
+    fn bytes -> report_booster_update(context, %{"total_size_bytes" => bytes}) end
+  end
+
+  defp report_booster_update(context, fields) do
+    StepSupport.report_progress(
+      context.progress_reporter,
+      Map.merge(
+        %{
+          "source" => "encoding_booster",
+          "executor" => "encoding_booster",
+          "status" => "encoding",
+          "stage" => "transcode",
+          "step_id" => context.step_id,
+          "codec" => context.codec,
+          "size" => context.size,
+          "container" => context.container
+        },
+        fields
+      )
+    )
   end
 
   defp estimated_booster_output_bytes(context, video_bitrate) do

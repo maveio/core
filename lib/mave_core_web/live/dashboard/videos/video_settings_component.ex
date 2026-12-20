@@ -3700,7 +3700,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
       )
     end
 
-    %{prior | progress: 100, status: "succeeded"}
+    Map.merge(prior, %{progress: 100, encoding_progress: 100, status: "succeeded"})
   end
 
   defp encoding_row(
@@ -3708,10 +3708,14 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
          %{id: id, status: "executing"} = row,
          %{id: id, status: "executing"} = prior
        ) do
-    if prior.progress > row.progress, do: prior, else: row
+    if encoding_percent(prior) > encoding_percent(row) or prior.progress > row.progress,
+      do: prior,
+      else: row
   end
 
   defp encoding_row(_, row, _prior), do: row
+
+  defp encoding_percent(row), do: Map.get(row, :encoding_progress, row.progress) || 0
 
   attr :encoding, :list, required: true
 
@@ -3764,7 +3768,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent do
           </div>
         </div>
         <.progress_bar
-          progress={rendition.progress || 0}
+          progress={encoding_percent(rendition)}
           label={"#{encoding_status_label(rendition)} #{rendition.codec} #{rendition.size}"}
           class="my-2.5"
         />

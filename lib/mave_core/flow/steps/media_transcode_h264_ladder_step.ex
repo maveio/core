@@ -463,6 +463,7 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeH264LadderStep do
       options =
         profile.request_options
         |> Keyword.put(:on_chunk, on_chunk)
+        |> Keyword.put(:on_encoded_ms, encoded_time_callback(on_chunk, 0))
         |> maybe_add_encoding_booster_referer(input_url)
 
       try do
@@ -559,6 +560,10 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeH264LadderStep do
         options
         |> Keyword.put(:start_seconds, chunk.start_seconds)
         |> Keyword.put(:duration_seconds, chunk.duration_seconds)
+        |> Keyword.put(
+          :on_encoded_ms,
+          encoded_time_callback(options[:on_chunk], chunk.start_seconds)
+        )
         |> Keyword.put(
           :on_chunk,
           BoosterChunking.cumulative_progress(Keyword.get(options, :on_chunk), completed_bytes)
@@ -1037,6 +1042,13 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeH264LadderStep do
 
   defp derived_booster_speed_x(_total_ms, _ffmpeg_elapsed_ms), do: nil
 
+  defp encoded_time_callback(nil, _start_seconds), do: nil
+
+  defp encoded_time_callback(report, start_seconds) do
+    offset = round(start_seconds * 1000)
+    fn ms -> report.({:encoded_ms, offset + ms}) end
+  end
+
   defp encoding_booster_chunk_progress(%{progress_reporter: nil}, _variants, _variant),
     do: {nil, nil}
 
@@ -1047,57 +1059,26 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeH264LadderStep do
     initial_bytes = previous_progress.bytes
     started_at_ms = now_ms - previous_progress.elapsed_ms
 
-    Process.put(progress_key, %{
+    initial = %{
       last_bytes: initial_bytes,
       last_report_ms: now_ms,
       max_bytes: initial_bytes,
+      encoded_ms: 0,
       received_bytes?: initial_bytes > 0,
       started_at_ms: started_at_ms
-    })
+    }
 
-    report_encoding_booster_live_progress(
-      context,
-      variants,
-      variant,
-      initial_bytes,
-      initial_bytes,
-      started_at_ms,
-      now_ms,
-      true
-    )
+    Process.put(progress_key, initial)
+    report_encoding_booster_live_progress(context, variants, variant, initial, true)
 
-    on_chunk = fn total_bytes ->
-      now_ms = System.monotonic_time(:millisecond)
-      state = Process.get(progress_key)
+    on_chunk = fn update ->
+      state = Process.get(progress_key, initial)
+      now = System.monotonic_time(:millisecond)
 
-      case state do
-        %{last_bytes: last_bytes, last_report_ms: last_report_ms, received_bytes?: true}
-        when total_bytes >= last_bytes and total_bytes - last_bytes < 1_048_576 and
-               now_ms - last_report_ms < 1_000 ->
-          :ok
-
-        _other ->
-          started_at_ms = encoding_booster_progress_started_at(state, now_ms)
-          max_bytes = max(total_bytes, encoding_booster_progress_max_bytes(state))
-
-          Process.put(progress_key, %{
-            last_bytes: total_bytes,
-            last_report_ms: now_ms,
-            max_bytes: max_bytes,
-            received_bytes?: true,
-            started_at_ms: started_at_ms
-          })
-
-          report_encoding_booster_live_progress(
-            context,
-            variants,
-            variant,
-            total_bytes,
-            max_bytes,
-            started_at_ms,
-            now_ms,
-            false
-          )
+      if next = update_booster_progress(state, update, now) do
+        Process.put(progress_key, next)
+        first_timestamp? = state.encoded_ms == 0 and next.encoded_ms > 0
+        report_encoding_booster_live_progress(context, variants, variant, next, first_timestamp?)
       end
     end
 
@@ -1121,35 +1102,41 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeH264LadderStep do
   defp non_negative_progress_integer(value) when is_integer(value) and value >= 0, do: value
   defp non_negative_progress_integer(_value), do: 0
 
-  defp encoding_booster_progress_started_at(%{started_at_ms: existing_started_at_ms}, _now_ms),
-    do: existing_started_at_ms
+  defp update_booster_progress(state, {:encoded_ms, ms}, now) do
+    if ms > state.encoded_ms, do: %{state | encoded_ms: ms, last_report_ms: now}
+  end
 
-  defp encoding_booster_progress_started_at(_state, now_ms), do: now_ms
+  defp update_booster_progress(state, bytes, now) do
+    unless state.received_bytes? and bytes >= state.last_bytes and
+             bytes - state.last_bytes < 1_048_576 and now - state.last_report_ms < 1_000 do
+      %{
+        state
+        | last_bytes: bytes,
+          last_report_ms: now,
+          received_bytes?: true,
+          max_bytes: max(state.max_bytes, bytes)
+      }
+    end
+  end
 
-  defp encoding_booster_progress_max_bytes(%{max_bytes: max_bytes}) when is_integer(max_bytes),
-    do: max_bytes
-
-  defp encoding_booster_progress_max_bytes(_state), do: 0
-
-  defp report_encoding_booster_live_progress(
-         context,
-         variants,
-         variant,
-         total_bytes,
-         progress_bytes,
-         started_at_ms,
-         now_ms,
-         force?
-       ) do
+  defp report_encoding_booster_live_progress(context, variants, variant, state, force?) do
     total_ms = inspect_duration_ms(context.dependency_outputs)
-    estimated_total_bytes = encoding_booster_estimated_total_bytes(context, variant, total_ms)
-    ratio = encoding_booster_output_ratio(progress_bytes, estimated_total_bytes)
-    elapsed_ms = max(now_ms - started_at_ms, 0)
+
+    ratio =
+      if state.encoded_ms > 0 and is_integer(total_ms) and total_ms > 0 do
+        min(state.encoded_ms / total_ms, 0.99)
+      else
+        estimated_total_bytes = encoding_booster_estimated_total_bytes(context, variant, total_ms)
+        encoding_booster_output_ratio(state.max_bytes, estimated_total_bytes)
+      end
+
+    elapsed_ms = max(state.last_report_ms - state.started_at_ms, 0)
 
     progress =
       %{
         "source" => "encoding_booster",
-        "status" => if(total_bytes > 0, do: "executing", else: "started"),
+        "status" =>
+          if(state.max_bytes > 0 or state.encoded_ms > 0, do: "executing", else: "started"),
         "stage" => "transcode",
         "step_id" => context.step_id,
         "codec" => "h264",
@@ -1164,7 +1151,7 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeH264LadderStep do
         "total_ms" => total_ms,
         "speed_x" => estimated_booster_speed_x(total_ms, ratio, elapsed_ms),
         "ffmpeg_elapsed_ms" => elapsed_ms,
-        "total_size_bytes" => progress_bytes,
+        "total_size_bytes" => state.max_bytes,
         "force" => force?
       }
       |> Enum.reject(fn {_key, value} -> is_nil(value) end)

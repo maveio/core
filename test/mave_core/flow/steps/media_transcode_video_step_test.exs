@@ -12,6 +12,7 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeVideoStepTest do
         options
       })
 
+      if options[:on_encoded_ms], do: options[:on_encoded_ms].(4_000)
       if is_function(options[:on_chunk], 1), do: options[:on_chunk].(2_048)
 
       {:ok, _body} =
@@ -103,6 +104,7 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeVideoStepTest do
              round((2_000_000 + 128_000) * 10_000 / 8_000 * 2.0) + 8 * 1024 * 1024
 
     assert_receive {:video_booster_request, input_url, options}
+    assert_receive {:"$gen_cast", {:progress, %{"percent" => 40.0, "out_time_ms" => 4_000}}}
     assert input_url =~ "mave-upload/qingb/source.mp4"
     assert options[:encoding_profile] == "mave-production-v3"
     assert options[:codec] == "h264"

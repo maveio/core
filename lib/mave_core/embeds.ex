@@ -2614,6 +2614,7 @@ defmodule MaveCore.Embeds do
       phase: phase,
       progress: normalize_progress(progress_override)
     }
+    |> Map.merge(Map.take(rendition, [:encoding_progress]))
   end
 
   defp flow_rendition_status(rendition, progress) do
@@ -3130,9 +3131,11 @@ defmodule MaveCore.Embeds do
     size = normalize_rendition_value(Map.get(params, "size") || "sd")
 
     if hls_variant_plannable?(params, codec, size, runtime_plan) do
+      source = Map.get(runtime_plan.step_runs_by_id, params["source_step_id"])
+
       upstream_progress =
-        case Map.get(runtime_plan.step_runs_by_id, params["source_step_id"]) do
-          %StepRun{} = source -> downstream_hls_progress(source)
+        case source do
+          %StepRun{} -> downstream_hls_progress(source)
           nil -> Map.get(transcode_progress_by_variant, {codec, size})
         end
 
@@ -3147,10 +3150,29 @@ defmodule MaveCore.Embeds do
         size: size,
         status: status,
         phase: phase,
+        encoding_progress: encoding_progress(phase, source, upstream_progress),
         progress: progress
       }
     end
   end
+
+  # Keep the combined HLS value for overall status. The dashboard bar tracks
+  # just the encoder, even while the finished video is being packaged.
+  defp encoding_progress("packaging", _, _), do: 100
+
+  defp encoding_progress("encoding", %StepRun{} = source, _) do
+    case get_in(source.execution_metadata || %{}, ["progress"]) do
+      %{"status" => "started"} -> 0
+      %{"percent" => percent} -> normalize_progress(percent)
+      _ -> 0
+    end
+  end
+
+  defp encoding_progress("encoding", nil, upstream) do
+    round(upstream * 100 / @hls_transcode_phase_complete_progress)
+  end
+
+  defp encoding_progress(_, _, _), do: 0
 
   defp planned_hls_phase("executing", _upstream_progress), do: "packaging"
 

@@ -38,21 +38,21 @@ end
 defmodule MaveCore.EncodingBooster.ProgressEvents do
   @moduledoc false
 
-  defstruct [:on_chunk]
+  defstruct [:on_chunk, :on_encoded_ms]
 end
 
 defimpl Collectable, for: MaveCore.EncodingBooster.ProgressEvents do
-  def into(%{on_chunk: on_chunk}) do
+  def into(callbacks) do
     {initial_acc, collector} = Collectable.into("")
 
     wrapped_collector = fn
       {acc, buffered}, {:cont, data} ->
         {lines, buffered} = complete_lines(buffered <> IO.iodata_to_binary(data))
-        Enum.each(lines, &notify(&1, on_chunk))
+        Enum.each(lines, &notify(&1, callbacks))
         {collector.(acc, {:cont, data}), buffered}
 
       {acc, buffered}, :done ->
-        if buffered != "", do: notify(buffered, on_chunk)
+        if buffered != "", do: notify(buffered, callbacks)
         collector.(acc, :done)
 
       {acc, _buffered}, :halt ->
@@ -69,20 +69,33 @@ defimpl Collectable, for: MaveCore.EncodingBooster.ProgressEvents do
     end
   end
 
-  defp notify(line, on_chunk) when is_function(on_chunk, 1) do
-    with {:ok, %{"uploaded_bytes" => bytes}} <- Jason.decode(line),
-         true <- is_integer(bytes) and bytes >= 0 do
-      on_chunk.(bytes)
-    else
-      _other -> :ok
+  defp notify(line, callbacks) do
+    with {:ok, event} when is_map(event) <- Jason.decode(line) do
+      notify_time(event, callbacks.on_encoded_ms)
+      notify_value(callbacks.on_chunk, event["uploaded_bytes"])
     end
+  end
+
+  defp notify_time(%{"status" => status, "metrics" => %{"out_time_us" => time}}, callback)
+       when status in ["encoding", "uploading"] and is_binary(time) do
+    case Integer.parse(time) do
+      {us, ""} when us >= 1000 -> notify_value(callback, div(us, 1000))
+      _ -> :ok
+    end
+  end
+
+  defp notify_time(_, _), do: :ok
+
+  defp notify_value(callback, value)
+       when is_function(callback, 1) and is_integer(value) and value >= 0 do
+    callback.(value)
   rescue
     _error -> :ok
   catch
     _kind, _reason -> :ok
   end
 
-  defp notify(_line, _on_chunk), do: :ok
+  defp notify_value(_, _), do: :ok
 end
 
 defmodule MaveCore.EncodingBooster.Faststart do
@@ -787,7 +800,7 @@ defmodule MaveCore.EncodingBooster do
             @default_connect_timeout_ms
           )
       ],
-      into: %ProgressEvents{on_chunk: Keyword.get(opts, :on_chunk)}
+      into: %ProgressEvents{on_chunk: opts[:on_chunk], on_encoded_ms: opts[:on_encoded_ms]}
     ]
 
     request_transport_options(profile, url, base_options)
