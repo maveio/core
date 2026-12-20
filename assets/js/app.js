@@ -49,6 +49,39 @@ const PreserveScrollHook = {
   },
 }
 
+// A collapsing encode bar enlarges the scroll area. Keep the current offset
+// reachable without leaving extra space once the user scrolls back up.
+const VideoSettingsScrollHook = {
+  mounted() {
+    this.scroller = this.el.parentElement
+    this.tab = this.el.dataset.tab
+    this.offset = 0
+    this.onScroll = () => {
+      const top = Math.max(0, this.scroller.scrollTop)
+      this.offset = this.el.hasAttribute("data-encoding") ? top : Math.min(top, this.offset)
+      this.reserveSpace()
+    }
+    this.scroller.addEventListener("scroll", this.onScroll, { passive: true })
+    this.onScroll()
+  },
+
+  updated() {
+    if (this.tab !== this.el.dataset.tab) {
+      this.tab = this.el.dataset.tab
+      this.offset = 0
+    }
+    this.reserveSpace()
+  },
+
+  reserveSpace() {
+    this.el.style.minHeight = this.offset ? `calc(100% + ${this.offset}px)` : ""
+  },
+
+  destroyed() {
+    this.scroller.removeEventListener("scroll", this.onScroll)
+  },
+}
+
 const ContentEditableHook = {
   mounted() {
     this.titleElement = this.el.querySelector("[data-title]")
@@ -793,6 +826,7 @@ const liveSocket = new LiveSocket("/live", Socket, {
     description_document: DescriptionDocumentHook,
     description_playback: DescriptionPlaybackHook,
     preserve_scroll: PreserveScrollHook,
+    video_settings_scroll: VideoSettingsScrollHook,
   },
   uploaders: { cdn },
 })

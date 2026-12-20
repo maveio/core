@@ -129,8 +129,8 @@ defmodule MaveCore.Embeds.PendingMedia do
     |> Enum.reduce(@empty, &add_pending(&1, context, &2))
   end
 
-  # A step can finish before its files have been persisted. Subtitles and
-  # descriptions can also finish after the video becomes playable.
+  # A step can finish before its files have been persisted, even when the
+  # original video is already playable.
   defp pending_step?(
          %{
            step_type: "media.transcode_audio",
@@ -139,7 +139,7 @@ defmodule MaveCore.Embeds.PendingMedia do
          },
          %{video_status: status, audio_tracks: []}
        )
-       when status in ["uploading", "preparing"], do: true
+       when status in ["uploading", "preparing", "playable"], do: true
 
   defp pending_step?(
          %{status: "succeeded", step_type: type, output: %{"status" => "ok"} = output},
