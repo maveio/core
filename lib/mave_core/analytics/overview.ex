@@ -262,7 +262,7 @@ defmodule MaveCore.Analytics.Overview do
   end
 
   # One row per (video, session) with at least one second watched.
-  defp views_cte() do
+  defp views_cte do
     """
     WITH ordered AS (
       SELECT
