@@ -1025,6 +1025,26 @@ defmodule MaveCore.EncodingBoosterTest do
     refute File.exists?(output_path)
   end
 
+  test "an exhausted GPU budget skips the scaler while CPU capacity still warms" do
+    configure_booster(warmup_requests: 1)
+    configure_gpu_booster(warmup_max_in_flight: 1)
+    Application.put_env(:mave_core, :gpu_encoding_booster_scaler_adapter, GpuScalerStub)
+    Req.default_options(plug: {Req.Test, __MODULE__})
+    owner = self()
+
+    assert WarmupLimiter.reserve(:gpu, 1, 1) == 1
+    on_exit(fn -> WarmupLimiter.release(:gpu, 1) end)
+
+    Req.Test.expect(__MODULE__, fn conn ->
+      send(owner, {:warmup, conn.request_path})
+      send_resp(conn, 200, ~s({"status":"ok"}))
+    end)
+
+    assert :ok = EncodingBooster.warmup_async("ubg50")
+    assert_receive {:warmup, "/warmup"}
+    refute_received :gpu_scale_requested
+  end
+
   test "requests the GPU pool before warming the GPU endpoint" do
     Application.put_env(:mave_core, :encoding_booster, enabled: false)
 
@@ -1047,6 +1067,7 @@ defmodule MaveCore.EncodingBoosterTest do
     assert :ok = EncodingBooster.warmup_async("ubg50")
     assert_receive :gpu_scale_requested
     assert_receive :gpu_health_requested
+    assert eventually(fn -> WarmupLimiter.in_flight(:gpu) == 0 end)
   end
 
   test "GPU encode falls through immediately when the pool is not ready", %{

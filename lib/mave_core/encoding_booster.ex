@@ -303,39 +303,32 @@ defmodule MaveCore.EncodingBooster do
   """
   @spec warmup_async(String.t() | nil) :: :ok
   def warmup_async(space_hash) when is_binary(space_hash) do
-    profiles = Enum.filter([:cpu, :gpu], &enabled?/1)
-
-    if profiles != [] do
-      reservations = Enum.map(profiles, &reserve_warmup/1)
-      _ = Task.start(fn -> run_warmups(profiles, reservations) end)
-    end
+    [:cpu, :gpu]
+    |> Enum.filter(&enabled?/1)
+    |> Enum.each(&start_warmups/1)
 
     :ok
   end
 
   def warmup_async(_space_hash), do: :ok
 
-  defp run_warmups(profiles, reservations) do
-    maybe_scale_gpu(profiles)
+  defp run_warmups(profile, granted) do
+    if profile == :gpu, do: gpu_scaler().prewarm()
 
-    targets =
-      Enum.flat_map(reservations, fn {profile, granted} -> List.duplicate(profile, granted) end)
-
-    if targets != [] do
-      targets
-      |> Task.async_stream(&warmup/1,
-        max_concurrency: length(targets),
-        ordered: false,
-        timeout: 90_000,
-        on_timeout: :kill_task
-      )
-      |> Stream.run()
-    end
+    profile
+    |> List.duplicate(granted)
+    |> Task.async_stream(&warmup/1,
+      max_concurrency: granted,
+      ordered: false,
+      timeout: 90_000,
+      on_timeout: :kill_task
+    )
+    |> Stream.run()
   after
-    Enum.each(reservations, fn {profile, granted} -> WarmupLimiter.release(profile, granted) end)
+    WarmupLimiter.release(profile, granted)
   end
 
-  defp reserve_warmup(profile) do
+  defp start_warmups(profile) do
     requests = warmup_requests(profile)
     granted = WarmupLimiter.reserve(profile, requests, warmup_max_in_flight(profile, requests))
 
@@ -345,7 +338,9 @@ defmodule MaveCore.EncodingBooster do
       )
     end
 
-    {profile, granted}
+    if granted > 0 do
+      Task.start(fn -> run_warmups(profile, granted) end)
+    end
   end
 
   # Two bursts cover two uploads that finish together without letting a batch
@@ -1568,14 +1563,6 @@ defmodule MaveCore.EncodingBooster do
       :gpu_encoding_booster_scaler_adapter,
       GpuEncodingBoosterScaler
     )
-  end
-
-  defp maybe_scale_gpu(profiles) do
-    if :gpu in profiles do
-      _ = gpu_scaler().prewarm()
-    end
-
-    :ok
   end
 
   defp maybe_put_instance_id(metadata, %Req.Response{} = response) do
