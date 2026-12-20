@@ -125,9 +125,34 @@ defmodule MaveCore.Embeds.PendingMedia do
     }
 
     run.step_runs
-    |> Enum.filter(&(&1.status in @active))
+    |> Enum.filter(&pending_step?(&1, current))
     |> Enum.reduce(@empty, &add_pending(&1, context, &2))
   end
+
+  # A step can finish before its files have been persisted. Subtitles and
+  # descriptions can also finish after the video becomes playable.
+  defp pending_step?(
+         %{
+           step_type: "media.transcode_audio",
+           status: "succeeded",
+           output: %{"status" => "ok", "audio_tracks" => [_ | _]}
+         },
+         %{video_status: status, audio_tracks: []}
+       )
+       when status in ["uploading", "preparing"], do: true
+
+  defp pending_step?(
+         %{status: "succeeded", step_type: type, output: %{"status" => "ok"} = output},
+         _
+       ) do
+    case media_kind(type) do
+      :subtitles -> match?([_ | _], output["subtitles"])
+      :audio_descriptions -> is_map(output["audio_description"])
+      _ -> false
+    end
+  end
+
+  defp pending_step?(step, _current), do: step.status in @active
 
   defp add_pending(step, context, pending) do
     kind = media_kind(step.step_type)
@@ -135,9 +160,7 @@ defmodule MaveCore.Embeds.PendingMedia do
     if kind && eligible?(kind, context.run, context.outputs) &&
          not blocked?(step.step_id, kind, context, MapSet.new()) do
       params = get_in(context.definitions, [step.step_id, "params"]) || %{}
-      row = row(kind, step, params, context.language, context.run)
-
-      rows = pending_rows(kind, row, context.run.input)
+      rows = pending_rows(kind, step, params, context)
       visible = Enum.reject(rows, &materialized?(kind, &1, context.current))
       Map.update!(pending, kind, &(&1 ++ visible))
     else
@@ -145,11 +168,26 @@ defmodule MaveCore.Embeds.PendingMedia do
     end
   end
 
-  defp pending_rows(:subtitles, row, %{"subtitle_sounds_enabled" => true}) do
-    [row, Map.merge(row, %{id: row.id <> "-sdh", label: row.label <> " (SDH)", sdh: true})]
+  defp pending_rows(:subtitles, %{status: "succeeded"} = step, params, context) do
+    for %{} = track <- step.output["subtitles"] do
+      language = track["language"] || step.output["language"]
+      row = row(:subtitles, step, params, context, language)
+      if track["sdh"] == true, do: sdh_row(row), else: row
+    end
   end
 
-  defp pending_rows(_, row, _), do: [row]
+  defp pending_rows(kind, step, params, context) do
+    language = get_in(step.output || %{}, ["audio_description", "language"])
+    row = row(kind, step, params, context, language)
+
+    if kind == :subtitles and context.run.input["subtitle_sounds_enabled"] == true,
+      do: [row, sdh_row(row)],
+      else: [row]
+  end
+
+  defp sdh_row(row) do
+    Map.merge(row, %{id: row.id <> "-sdh", label: row.label <> " (SDH)", sdh: true})
+  end
 
   defp blocked?(id, kind, context, seen) do
     if MapSet.member?(seen, id) do
@@ -205,13 +243,10 @@ defmodule MaveCore.Embeds.PendingMedia do
 
   defp eligible?(_, _run, outputs), do: get_in(outputs, ["inspect_media", "has_audio"]) != false
 
-  defp row(kind, step, params, detected, run) do
+  defp row(kind, step, params, context, output_language) do
     language =
-      if step.step_type == "ai.translate_subtitles" do
-        Languages.normalize_media_language(params["target_language"] || "en")
-      else
-        Languages.normalize_media_language(params["language"]) || detected
-      end
+      Languages.normalize_media_language(output_language) ||
+        planned_language(step, params, context.language)
 
     name = Languages.spoken_language(language)
 
@@ -219,9 +254,15 @@ defmodule MaveCore.Embeds.PendingMedia do
       id: "generated-#{step.id}",
       label: row_label(kind, params, language, name),
       language: language,
-      state: row_state(kind, step, run)
+      state: row_state(kind, step, context.run)
     }
   end
+
+  defp planned_language(%{step_type: "ai.translate_subtitles"}, params, _detected),
+    do: Languages.normalize_media_language(params["target_language"] || "en")
+
+  defp planned_language(_, params, detected),
+    do: Languages.normalize_media_language(params["language"]) || detected
 
   defp row_label(:audio_tracks, params, language, _name),
     do:
@@ -235,7 +276,8 @@ defmodule MaveCore.Embeds.PendingMedia do
   defp row_label(:audio_descriptions, _params, _language, name), do: "#{name} (AD)"
   defp row_label(:subtitles, _params, _language, name), do: name || "Subtitles"
 
-  defp row_state(_kind, %{status: "executing"}, _run), do: :processing
+  defp row_state(_kind, %{status: status}, _run) when status in ["executing", "succeeded"],
+    do: :processing
 
   defp row_state(:audio_descriptions, _step, run) do
     if Enum.any?(run.step_runs, &(&1.step_type in @ad_types and &1.status == "executing")),

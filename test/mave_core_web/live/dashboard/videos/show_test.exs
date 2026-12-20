@@ -700,6 +700,337 @@ defmodule MaveCoreWeb.Live.Dashboard.Videos.ShowTest do
     assert html =~ "pages"
   end
 
+  test "all Info loaders stay active when work is rescheduled", %{conn: conn} do
+    {conn, space} = authenticated_conn(conn)
+    video = video_embed_fixture(space, %{name: "Info loaders"})
+    run = rendition_run(space, video)
+    inspected_media(run)
+
+    steps = [
+      {"videos", "media.transcode_video", %{"codec" => "h264"}},
+      {"audio", "media.transcode_audio", %{"codec" => "mp3"}},
+      {"subtitles", "ai.transcribe_audio", %{}},
+      {"clips", "media.transcode_video", %{"codec" => "av1"}},
+      {"keyframes", "media.transcode_video", %{"keyframe_interval" => 2}},
+      {"images", "media.extract_frame", %{"role" => "poster", "codec" => "webp"}}
+    ]
+
+    for {group, type, params} <- steps do
+      Repo.insert!(%StepRun{
+        flow_run_id: run.id,
+        step_id: group,
+        step_type: type,
+        input: %{"params" => params}
+      })
+    end
+
+    {:ok, view, _} = live(conn, "/videos/#{video.id}")
+    render_click(element(view, ~s([phx-value-tab="info"])))
+
+    for {group, _, _} <- steps do
+      refute has_element?(view, "#rendition-group-#{group} .animate-spin")
+    end
+
+    for status <- ~w(executing scheduled queued executing failed) do
+      from(s in StepRun, where: s.flow_run_id == ^run.id and s.step_id != "inspect_media")
+      |> Repo.update_all(set: [status: status])
+
+      send(view.pid, {:embed_updated, %{"space_id" => space.id, "embed_id" => video.id}})
+      indicator = if status == "failed", do: ".from-red-400", else: ".animate-spin"
+
+      for {group, _, _} <- steps do
+        assert has_element?(view, "#rendition-group-#{group} #{indicator}"),
+               "#{group} at #{status}"
+      end
+    end
+  end
+
+  test "image activity covers all formats of the same image", %{conn: conn} do
+    {conn, space} = authenticated_conn(conn)
+    video = video_embed_fixture(space, %{name: "Image progress"})
+    run = rendition_run(space, video)
+    inspected_media(run)
+
+    [jpg, webp] =
+      for codec <- ~w(jpg webp) do
+        Repo.insert!(%StepRun{
+          flow_run_id: run.id,
+          step_id: codec,
+          step_type: "media.extract_frame",
+          input: %{"params" => %{"role" => "poster", "codec" => codec}}
+        })
+      end
+
+    {:ok, view, _} = live(conn, "/videos/#{video.id}")
+    render_click(element(view, ~s([phx-value-tab="info"])))
+    update_rendition(view, space, video, jpg, completed_output("poster", "jpg", "jpg"))
+    assert has_element?(view, "#rendition-group-images .animate-spin")
+    update_rendition(view, space, video, webp, completed_output("poster", "webp", "webp"))
+    assert has_element?(view, "#rendition-group-images .from-green-400")
+  end
+
+  test "Settings keeps original audio visible from transcoding through playback without a reload",
+       %{conn: conn} do
+    {conn, space} = authenticated_conn(conn)
+
+    video =
+      video_embed_fixture(space, %{name: "Audio progress"}) |> Repo.preload(asset: :current_video)
+
+    current =
+      video.asset.current_video |> Ecto.Changeset.change(status: "preparing") |> Repo.update!()
+
+    run = rendition_run(space, video)
+    inspected_media(run)
+
+    audio =
+      Repo.insert!(%StepRun{
+        flow_run_id: run.id,
+        step_id: "audio",
+        step_type: "media.transcode_audio",
+        status: "executing"
+      })
+
+    hls =
+      Repo.insert!(%StepRun{
+        flow_run_id: run.id,
+        step_id: "hls_audio",
+        step_type: "media.package_hls_audio"
+      })
+
+    {:ok, view, _} = live(conn, "/videos/#{video.id}")
+    assert has_element?(view, "#audio-track-settings .animate-spin")
+
+    source = %{"filename" => "audio.mp3", "label" => "Original", "default" => true}
+    output = Keyword.fetch!(completed_output("audio", "mp3", "mp3"), :output)
+
+    update_rendition(view, space, video, audio,
+      status: "succeeded",
+      output: Map.put(output, "audio_tracks", [source])
+    )
+
+    assert has_element?(view, "#audio-track-settings .animate-spin")
+
+    track =
+      Repo.insert!(%AudioTrack{
+        video_id: current.id,
+        filename: "audio.mp3",
+        label: "Original",
+        default: true
+      })
+
+    send(view.pid, {:refresh_processing_progress, space.id, video.id})
+    assert has_element?(view, "#audio-track-settings .animate-spin")
+    render_click(element(view, ~s([phx-value-tab="info"])))
+    assert has_element?(view, "#rendition-group-audio .animate-spin")
+    update_rendition(view, space, video, hls, completed_output("audio", "aac", "hls"))
+    assert has_element?(view, "#rendition-group-audio .from-green-400")
+    render_click(element(view, ~s([phx-value-tab="options"])))
+
+    current |> Ecto.Changeset.change(status: "playable") |> Repo.update!()
+    Events.broadcast_updated(space.id, video.id, %{"phase" => "processing"})
+    assert has_element?(view, "#audio-track-language-form-#{track.id}")
+    refute has_element?(view, "#audio-track-settings [aria-busy=true]")
+  end
+
+  test "Settings keeps descriptions and subtitles visible until they are editable", %{conn: conn} do
+    {conn, space} = authenticated_conn(conn)
+
+    embed =
+      video_embed_fixture(space, %{name: "Media progress"}) |> Repo.preload(asset: :current_video)
+
+    video =
+      embed.asset.current_video |> Ecto.Changeset.change(status: "preparing") |> Repo.update!()
+
+    run = rendition_run(space, embed)
+
+    input =
+      Map.merge(run.input, %{
+        "language" => "nl",
+        "subtitle_sounds_enabled" => true,
+        "audio_description" => %{"languages" => ["original"]}
+      })
+
+    run |> Ecto.Changeset.change(input: input) |> Repo.update!()
+    inspected_media(run)
+
+    [description, subtitles] =
+      for type <- ["media.mix_audio_description", "ai.transcribe_audio"] do
+        Repo.insert!(%StepRun{
+          flow_run_id: run.id,
+          step_id: type,
+          step_type: type,
+          status: "executing"
+        })
+      end
+
+    {:ok, view, _} = live(conn, "/videos/#{embed.id}")
+    assert has_element?(view, "#generated-#{description.id} .animate-spin")
+    assert has_element?(view, "#generated-#{subtitles.id} .animate-spin")
+    assert has_element?(view, "#generated-#{subtitles.id}-sdh .animate-spin")
+
+    update_rendition(view, space, embed, description,
+      status: "succeeded",
+      output: %{"status" => "ok", "audio_description" => %{"language" => "nl"}}
+    )
+
+    update_rendition(view, space, embed, subtitles,
+      status: "succeeded",
+      output: %{
+        "status" => "ok",
+        "subtitles" => [%{"language" => "nl"}, %{"language" => "nl", "sdh" => true}]
+      }
+    )
+
+    assert has_element?(view, "#generated-#{description.id} .animate-spin")
+    assert has_element?(view, "#generated-#{subtitles.id} .animate-spin")
+    assert has_element?(view, "#generated-#{subtitles.id}-sdh .animate-spin")
+
+    ad =
+      Repo.insert!(%AudioDescription{
+        video_id: video.id,
+        language: "nl",
+        generation_language: "nl",
+        audio_filename: "ad.mp3",
+        vtt_filename: "ad.vtt"
+      })
+
+    tracks =
+      for sdh <- [false, true] do
+        Repo.insert!(%Subtitle{
+          video_id: video.id,
+          language: "nl",
+          path: "subtitle_#{sdh}.vtt",
+          sdh: sdh
+        })
+      end
+
+    send(view.pid, {:refresh_processing_progress, space.id, embed.id})
+
+    assert has_element?(
+             view,
+             "#audio-description-settings [aria-busy=true] input[value='Dutch (AD)']:disabled"
+           )
+
+    for {track, label} <- Enum.zip(tracks, ["Dutch", "Dutch (SDH)"]) do
+      assert has_element?(
+               view,
+               "#generated-subtitle-#{track.id} select:disabled option[selected]",
+               label
+             )
+    end
+
+    refute has_element?(view, "#generated-#{subtitles.id}")
+    refute has_element?(view, "#generated-#{subtitles.id}-sdh")
+    refute has_element?(view, "#generated-#{description.id}")
+    refute has_element?(view, "[id^=subtitle-language-form-]")
+
+    video |> Ecto.Changeset.change(status: "playable") |> Repo.update!()
+    Events.broadcast_updated(space.id, embed.id, %{"phase" => "processing"})
+    assert has_element?(view, "#audio-description-language-form-#{ad.id}")
+    for track <- tracks, do: assert(has_element?(view, "#subtitle-language-form-#{track.id}"))
+    refute has_element?(view, "[id^=generated-]")
+  end
+
+  test "clip activity continues between codecs of the same size", %{conn: conn} do
+    {conn, space} = authenticated_conn(conn)
+    video = video_embed_fixture(space, %{name: "Clip progress"})
+    run = rendition_run(space, video)
+
+    [hevc, av1] =
+      for codec <- ~w(hevc av1) do
+        Repo.insert!(%StepRun{
+          flow_run_id: run.id,
+          step_id: "clip_#{codec}",
+          step_type: "media.transcode_video",
+          input: %{"params" => %{"codec" => codec, "size" => "sd"}}
+        })
+      end
+
+    {:ok, view, _} = live(conn, "/videos/#{video.id}")
+    render_click(element(view, ~s([phx-value-tab="info"])))
+    spinner = "#rendition-group-clips .animate-spin"
+    refute has_element?(view, spinner)
+
+    hevc = update_rendition(view, space, video, hevc, status: "executing")
+    assert has_element?(view, spinner)
+    hevc = update_rendition(view, space, video, hevc, status: "scheduled")
+    assert has_element?(view, spinner)
+    update_rendition(view, space, video, hevc, completed_output("clip", "hevc", "mp4"))
+    assert has_element?(view, spinner)
+    refute has_element?(view, "#rendition-group-clips .from-green-400")
+
+    av1 = update_rendition(view, space, video, av1, status: "executing")
+    assert has_element?(view, spinner)
+
+    av1 =
+      update_rendition(view, space, video, av1,
+        execution_metadata: %{"progress" => %{"percent" => 100}}
+      )
+
+    assert has_element?(view, spinner)
+    av1 = update_rendition(view, space, video, av1, status: "failed")
+    assert has_element?(view, "#rendition-group-clips .from-red-400")
+    refute has_element?(view, spinner)
+    update_rendition(view, space, video, av1, completed_output("clip", "av1", "mp4"))
+    refute has_element?(view, spinner)
+    assert has_element?(view, "#rendition-group-clips .from-green-400")
+  end
+
+  test "main progress follows the video source through packaging and completion", %{conn: conn} do
+    {conn, space} = authenticated_conn(conn)
+    video = video_embed_fixture(space, %{name: "Encoding progress"})
+    run = rendition_run(space, video)
+
+    Repo.insert!(%StepRun{
+      flow_run_id: run.id,
+      step_id: "keyframes",
+      step_type: "media.transcode_video",
+      input: %{"params" => %{"keyframe_interval" => 2}},
+      status: "executing"
+    })
+
+    hls =
+      Repo.insert!(%StepRun{
+        flow_run_id: run.id,
+        step_id: "hls",
+        step_type: "media.package_hls_variant",
+        input: %{"params" => %{"source_step_id" => "main"}}
+      })
+
+    main =
+      Repo.insert!(%StepRun{
+        flow_run_id: run.id,
+        step_id: "main",
+        step_type: "media.transcode_video"
+      })
+
+    {:ok, view, _} = live(conn, "/videos/#{video.id}")
+    row = "#rendition_pending-#{hls.id}"
+    assert has_element?(view, row, "Queued")
+
+    main =
+      update_rendition(view, space, video, main,
+        status: "executing",
+        execution_metadata: %{"progress" => %{"percent" => 60}}
+      )
+
+    assert has_element?(view, ~s(#{row} [aria-valuenow="51"]))
+
+    main =
+      update_rendition(view, space, video, main,
+        execution_metadata: %{"progress" => %{"percent" => 30}}
+      )
+
+    assert has_element?(view, ~s(#{row} [aria-valuenow="51"]))
+    update_rendition(view, space, video, main, completed_output("video", "h264", "mp4"))
+    assert has_element?(view, row, "Packaging")
+    assert has_element?(view, ~s(#{row} [aria-valuenow="85"]))
+    update_rendition(view, space, video, hls, completed_output("video", "h264", "hls"))
+    assert has_element?(view, ~s(#{row} [aria-valuenow="100"]))
+    {:ok, reopened, _} = live(conn, "/videos/#{video.id}")
+    refute has_element?(reopened, ".rendition-status-indicator")
+  end
+
   test "/videos/:id keeps failed processing videos out of the upload state", %{conn: conn} do
     {conn, space} = authenticated_conn(conn)
     video = placeholder_video_embed_fixture(space, %{name: "Failed HLS Processing"})
@@ -4168,6 +4499,46 @@ defmodule MaveCoreWeb.Live.Dashboard.Videos.ShowTest do
       |> init_test_session(user_token: session_token)
 
     {conn, logged_in_user.current_space_membership.space}
+  end
+
+  defp inspected_media(run) do
+    Repo.insert!(%StepRun{
+      flow_run_id: run.id,
+      step_id: "inspect_media",
+      step_type: "media.inspect",
+      status: "succeeded",
+      output: %{"has_audio" => true, "has_video" => true},
+      execution_metadata: %{"processing_player" => %{"ready" => true}}
+    })
+  end
+
+  defp rendition_run(space, video) do
+    {:ok, template} = Flow.create_template(%{"slug" => "progress", "name" => "Progress"})
+
+    {:ok, version} =
+      Flow.create_version(template.id, %{
+        "definition" => %{
+          "steps" => [%{"id" => "source", "type" => "source.resolve", "name" => "Source"}]
+        }
+      })
+
+    Repo.insert!(%Run{
+      flow_template_id: template.id,
+      flow_version_id: version.id,
+      status: "running",
+      input: %{"space_hash" => space.hash, "embed_hash" => video.hash}
+    })
+  end
+
+  defp update_rendition(view, space, video, step, attrs) do
+    step = step |> Ecto.Changeset.change(attrs) |> Repo.update!()
+    send(view.pid, {:embed_updated, %{"space_id" => space.id, "embed_id" => video.id}})
+    step
+  end
+
+  defp completed_output(type, codec, container) do
+    rendition = %{"type" => type, "size" => "sd", "codec" => codec, "container" => container}
+    [status: "succeeded", output: %{"status" => "ok", "renditions" => [rendition]}]
   end
 
   defp space_fixture do

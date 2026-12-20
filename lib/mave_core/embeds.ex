@@ -590,6 +590,7 @@ defmodule MaveCore.Embeds do
 
     pending_media =
       PendingMedia.for_run(flow_run, current_version, %{
+        video_status: current_video && current_video.status,
         audio_tracks: audio_tracks,
         audio_descriptions: audio_descriptions,
         subtitles: subtitles
@@ -2299,6 +2300,41 @@ defmodule MaveCore.Embeds do
   end
 
   defp planned_flow_renditions_for_type(
+         type,
+         step_run,
+         params,
+         progress,
+         status,
+         _transcode_progress_by_variant,
+         runtime_plan
+       )
+       when type in ["media.transcode_audio", "media.package_hls_audio"] do
+    if inspected_audio?(runtime_plan) and params["description_source"] != true do
+      {codec, container} =
+        case type do
+          "media.package_hls_audio" ->
+            {"aac", "hls"}
+
+          "media.transcode_audio" ->
+            {params["codec"] || "mp3", params["container"] || params["codec"] || "mp3"}
+        end
+
+      [
+        %{
+          id: "pending-#{step_run.id}",
+          type: "audio",
+          codec: codec,
+          container: container,
+          progress: progress,
+          status: status
+        }
+      ]
+    else
+      []
+    end
+  end
+
+  defp planned_flow_renditions_for_type(
          "media.extract_frame",
          step_run,
          params,
@@ -2496,7 +2532,11 @@ defmodule MaveCore.Embeds do
       {normalize_rendition_value(Map.get(params, "codec") || "h264"),
        normalize_rendition_value(Map.get(params, "size") || "sd")}
 
-    Map.put(acc, key, progress)
+    if processing_integer_value(params["keyframe_interval"]) == 2 do
+      acc
+    else
+      Map.put(acc, key, progress)
+    end
   end
 
   defp put_transcode_progress_by_variant(
@@ -3089,7 +3129,12 @@ defmodule MaveCore.Embeds do
     size = normalize_rendition_value(Map.get(params, "size") || "sd")
 
     if hls_variant_plannable?(params, codec, size, runtime_plan) do
-      upstream_progress = Map.get(transcode_progress_by_variant, {codec, size})
+      upstream_progress =
+        case Map.get(runtime_plan.step_runs_by_id, params["source_step_id"]) do
+          %StepRun{} = source -> downstream_hls_progress(source)
+          nil -> Map.get(transcode_progress_by_variant, {codec, size})
+        end
+
       phase = planned_hls_phase(status, upstream_progress)
       {progress, status} = apply_upstream_hls_progress(progress, status, upstream_progress)
 

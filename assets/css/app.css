@@ -173,6 +173,34 @@
   display: contents
 }
 
+/* Interpolate between encoder reports without advancing past the latest value. */
+@media (prefers-reduced-motion: no-preference) {
+  .encoding-row[data-phase="encoding"] .progress-fill {
+    transition: width 5s cubic-bezier(.2, .35, .65, 1);
+  }
+
+  .encoding-row[data-phase="packaging"] .progress-fill {
+    transition: width 1s ease-out;
+  }
+
+  .encoding-row[data-complete] .progress-fill {
+    transition: width 400ms ease-out;
+  }
+
+  .encoding-row[data-complete] {
+    animation: encoding-collapse 250ms ease-in-out 500ms forwards;
+  }
+}
+
+@keyframes encoding-collapse {
+  to {
+    height: 0;
+    padding-block: 0;
+    border-top-width: 0;
+    opacity: 0;
+  }
+}
+
 /* Shared shimmer used by analytics placeholders while LiveView fetches data. */
 .data-loading-skeleton {
   position: relative;
