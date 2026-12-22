@@ -152,7 +152,7 @@ defmodule MaveCore.Flow.Steps.AssetUploadOriginalStepTest do
     assert output["content_type"] == "video/mp4"
   end
 
-  test "uploads a player shell with a transparent document background" do
+  test "publishes a transparent player that applies URL options before loading the component" do
     step_definition = %{"id" => "upload_original", "type" => "asset.upload_original"}
 
     context = %{
@@ -182,6 +182,10 @@ defmodule MaveCore.Flow.Steps.AssetUploadOriginalStepTest do
     assert player_html =~ ~s(<html lang="en" style="background: transparent;">)
     assert player_html =~ ~s(<body style="background: transparent;)
     refute player_html =~ "background: black"
+    assert player_html =~ ~s(<mave-player embed="ubg50LeDE9v86ye")
+
+    assert player_html =~
+             ~r/URLSearchParams\(location.search\).*player.setAttribute.*await import/s
   end
 
   test "loads source bytes from configured storage reference" do
