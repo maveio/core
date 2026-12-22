@@ -49,6 +49,8 @@ defmodule MaveCore.MixProject do
   defp deps do
     [
       {:phoenix, "~> 1.8.18"},
+      # Require the per-user temporary upload directory for consumers too.
+      {:plug, "~> 1.21"},
       # Keep downstream applications on the patched token/error boundary.
       {:plug_crypto, ">= 2.2.1 and < 3.0.0"},
       {:phoenix_ecto, "~> 4.5"},
