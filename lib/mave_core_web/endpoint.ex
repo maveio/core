@@ -50,10 +50,11 @@ defmodule MaveCoreWeb.Endpoint do
     event_prefix: [:phoenix, :endpoint],
     log: {__MODULE__, :log_level, []}
 
+  @body_limit 2_000_000
   plug Plug.Parsers,
-    parsers: [:urlencoded, :multipart, :json],
+    parsers: [:urlencoded, MaveCoreWeb.MultipartParams.parser(@body_limit), :json],
     pass: ["*/*"],
-    length: 2_000_000,
+    length: @body_limit,
     json_decoder: Phoenix.json_library()
 
   plug Plug.MethodOverride
