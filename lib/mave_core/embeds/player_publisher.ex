@@ -3,6 +3,9 @@ defmodule MaveCore.Embeds.PlayerPublisher do
 
   alias MaveCore.Embeds.SettingsSerializer
 
+  @external_resource Path.join(__DIR__, "player_params.js")
+  @player_params File.read!(@external_resource)
+
   @spec publish(
           module(),
           String.t(),
@@ -45,6 +48,7 @@ defmodule MaveCore.Embeds.PlayerPublisher do
         <script type="module">
           import { configureMave } from "#{SettingsSerializer.component_config_src()}";
           configureMave(#{SettingsSerializer.component_config_json()});
+          #{@player_params}
           await import("#{SettingsSerializer.component_src()}");
         </script>
       </head>

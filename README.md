@@ -101,6 +101,26 @@ Core uses Elixir, Phoenix, Oban, and FFmpeg. The graph fixes the workflow and
 output addressing; it does not guarantee bit-for-bit identical encoding.
 Contributor references are in [CONTRIBUTING.md](CONTRIBUTING.md#code-and-references).
 
+### Customize an iframe
+
+Append player attributes to the public iframe URL from the dashboard, for
+example `player.html?color=ff6600&locale=de&controls=play+time&loop=false`.
+Use `+` or `%20` for spaces and `%23` for a literal `#`. Omitted settings keep their
+saved values. Each iframe reads only its own URL.
+
+| Setting | Supported attributes |
+| --- | --- |
+| Playback | `autoplay` (`always`, `lazy`, `true`, `false`), `loop`, `muted`, `cache`, `quality` (`sd`, `hd`, `fhd`, `qhd`, `uhd`) |
+| Appearance | `color`, `opacity`, `controls` (space-separated), `theme` (name only), `poster` (seconds, `custom` or an HTTP or HTTPS image URL) |
+| Layout | `width`, `height`, `aspect-ratio` (CSS values inside the iframe) |
+| Language and tracks | `locale`, `subtitles`, `active-subtitle`, `audiotracks`, `audioadjustments` |
+| Audio display | `title`, `subtitle`, `type` (`line` or `wave`) |
+
+Use `true` or `false` for boolean flags. Autoplay starts muted and depends on
+browser policy. Embed IDs, tokens, external theme URLs and unknown attributes
+are ignored. Only newly published player pages read these parameters. Existing
+`player.html` files stay unchanged.
+
 ## Make Core your own
 
 See [private playback](docs/private_playback.md) for per-video access controls,
