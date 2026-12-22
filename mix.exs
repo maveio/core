@@ -78,7 +78,7 @@ defmodule MaveCore.MixProject do
       {:mint, ">= 1.12.0 and < 2.0.0"},
       {:castore, "~> 1.0.22"},
       # Override older transitive constraints to retain the upstream CA distrust.
-      {:certifi, "~> 2.18.0", override: true},
+      {:certifi, "~> 2.20.0", override: true},
       {:req_s3, "~> 0.2.5"},
       {:telemetry_metrics, "~> 1.0"},
       {:telemetry_poller, "~> 1.0"},
@@ -95,7 +95,7 @@ defmodule MaveCore.MixProject do
       {:nebulex_distributed, "~> 3.0"},
       {:cors_plug, "~> 3.0"},
       {:phoenix_storybook, "~> 1.3", only: [:dev, :test]},
-      {:hackney, "~> 4.11.1", override: true},
+      {:hackney, "~> 4.14.2", override: true},
       # Enforce the hostname verification fix for downstream dependency resolution.
       {:ssl_verify_fun, "~> 1.1.9"},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
