@@ -112,7 +112,14 @@ defmodule MaveCore.Flow.DiagnosticsTest do
     assert diagnostics.performance.runs.failed >= 1
     assert diagnostics.performance.runs.avg_duration_ms == 600_000
     assert diagnostics.performance.runs.p95_duration_ms == 600_000
-    assert Enum.sum(Enum.map(diagnostics.performance.throughput, & &1.total)) >= 1
+    performance = diagnostics.performance
+    assert Enum.sum(Enum.map(performance.throughput, & &1.total)) == performance.runs.total
+
+    assert hd(performance.throughput).bucket == %{
+             DateTime.truncate(performance.since, :second)
+             | minute: 0,
+               second: 0
+           }
 
     assert run = Enum.find(diagnostics.attention_runs, &(&1.id == failed_run.id))
     assert run.reason == :failed
@@ -138,6 +145,7 @@ defmodule MaveCore.Flow.DiagnosticsTest do
 
     assert manifest_metric.count == 1
     assert manifest_metric.avg_dependency_wait_ms == 120_000
+    assert manifest_metric.p95_dependency_wait_ms == 120_000
     assert manifest_metric.avg_queue_wait_ms == 180_000
     assert manifest_metric.p95_queue_wait_ms == 180_000
     assert manifest_metric.avg_execution_ms == 240_000
@@ -411,6 +419,11 @@ defmodule MaveCore.Flow.DiagnosticsTest do
     assert run.step_queue_wait_ms == 10_000
     assert run.step_execution_ms == 10_000
     assert run.step_ready_total_ms == 30_000
+
+    missing = Diagnostics.global_diagnostics(step_type: "unknown.step")
+    assert missing.status_counts.total == 0
+    assert missing.status_counts.succeeded == 0
+    assert missing.performance.runs.total == 1
   end
 
   test "run diagnostics returns one matching summarized run" do
@@ -454,6 +467,9 @@ defmodule MaveCore.Flow.DiagnosticsTest do
       Diagnostics.global_diagnostics(limit: 10, status: "succeeded", time_window: missed_window)
 
     refute Enum.any?(diagnostics.attention_runs, &(&1.id == succeeded_run.id))
+    assert diagnostics.status_counts.succeeded == 0
+    assert diagnostics.status_counts.total == 0
+    assert diagnostics.performance.runs.total == 1
   end
 
   test "dependency-blocked queued steps do not make an active run stale" do

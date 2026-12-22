@@ -10,7 +10,7 @@ defmodule MaveCore.Flow.Diagnostics do
 
   alias MaveCore.Embeds
   alias MaveCore.Embeds.{Embed, SettingsSerializer}
-  alias MaveCore.Flow.{Definition, Resolution, Run, StepRun}
+  alias MaveCore.Flow.{Definition, Resolution, Run, RunIssues, StepRun}
   alias MaveCore.Repo
   alias MaveCore.Spaces.Space
 
@@ -21,6 +21,28 @@ defmodule MaveCore.Flow.Diagnostics do
   @default_stale_minutes 30
   @default_since_hours 24
   @max_since_hours 72
+
+  @doc "Find the page of a run in the unfiltered global history."
+  def global_run_page(id, limit) do
+    newer =
+      from(run in Run,
+        where:
+          run.updated_at > parent_as(:target).updated_at or
+            (run.updated_at == parent_as(:target).updated_at and run.id > parent_as(:target).id),
+        select: count()
+      )
+
+    from(target in Run,
+      as: :target,
+      where: target.id == ^id,
+      select: %{before: subquery(newer)}
+    )
+    |> Repo.one()
+    |> case do
+      %{before: before} -> div(before, normalize_limit(limit)) + 1
+      nil -> nil
+    end
+  end
 
   def global_diagnostics(opts \\ []) do
     now = DateTime.utc_now()
@@ -52,8 +74,11 @@ defmodule MaveCore.Flow.Diagnostics do
       generated_at: now,
       stale_minutes: stale_minutes,
       since_hours: since_hours,
-      status_counts: status_counts(nil, video_status),
-      performance: performance_summary(nil, since, since_hours, now),
+      status_counts: status_counts(nil, video_status, step_type, time_window),
+      performance:
+        if(Keyword.get(opts, :include_performance, true),
+          do: performance_summary(nil, since, since_hours, now)
+        ),
       status: status,
       step_type_filter: step_type,
       time_window_filter: time_window,
@@ -100,7 +125,7 @@ defmodule MaveCore.Flow.Diagnostics do
       generated_at: now,
       stale_minutes: stale_minutes,
       since_hours: since_hours,
-      status_counts: status_counts(space, video_status),
+      status_counts: status_counts(space, video_status, step_type, time_window),
       performance: performance_summary(space, since, since_hours, now),
       status: status,
       step_type_filter: step_type,
@@ -348,10 +373,11 @@ defmodule MaveCore.Flow.Diagnostics do
     where(query, [run], fragment("?->>'embed_hash'", run.input) in subquery(embeds))
   end
 
-  defp order_attention_runs(query, nil), do: order_by(query, [run], desc: run.updated_at)
+  defp order_attention_runs(query, nil),
+    do: order_by(query, [run], desc: run.updated_at, desc: run.id)
 
   defp order_attention_runs(query, step_type) when is_binary(step_type) do
-    order_by(query, [run, metric], desc: metric.step_sort_ms, desc: run.updated_at)
+    order_by(query, [run, metric], desc: metric.step_sort_ms, desc: run.updated_at, desc: run.id)
   end
 
   defp total_pages(0, _limit), do: 0
@@ -414,6 +440,7 @@ defmodule MaveCore.Flow.Diagnostics do
   defp normalize_time_window(_time_window), do: nil
 
   defp normalize_status("resolved"), do: "resolved"
+  defp normalize_status(kind) when kind in ~w(blocked stalled warnings), do: kind
   defp normalize_status(status) when status in @job_statuses, do: status
   defp normalize_status(_status), do: "all"
 
@@ -424,6 +451,11 @@ defmodule MaveCore.Flow.Diagnostics do
   defp maybe_filter_space(query, nil), do: query
 
   defp maybe_filter_status(query, "all"), do: query
+
+  defp maybe_filter_status(query, kind) when kind in ~w(blocked stalled warnings) do
+    ids = select(RunIssues.query(kind), [run], run.id)
+    where(query, [run], run.id in subquery(ids))
+  end
 
   defp maybe_filter_status(query, "resolved"),
     do: where(query, [run], run.id in subquery(Resolution.run_ids_query()))
@@ -474,28 +506,26 @@ defmodule MaveCore.Flow.Diagnostics do
     |> Repo.one()
   end
 
-  defp status_counts(space_or_nil, video_status) do
-    resolved =
+  defp status_counts(space_or_nil, video_status, step_type, time_window) do
+    history =
       Run
       |> maybe_filter_space(space_or_nil)
       |> maybe_filter_video_status(video_status)
-      |> maybe_filter_status("resolved")
-      |> Repo.aggregate(:count)
+      |> maybe_filter_time_window(time_window)
+      |> maybe_filter_step_type(step_type)
+
+    resolved = history |> maybe_filter_status("resolved") |> Repo.aggregate(:count)
 
     counts =
-      Run
-      |> maybe_filter_space(space_or_nil)
-      |> maybe_filter_video_status(video_status)
+      history
       |> group_by([run], run.status)
       |> select([run], {run.status, count(run.id)})
       |> Repo.all()
       |> Map.new()
 
     activity_counts =
-      Run
+      history
       |> where([run], run.status == "running")
-      |> maybe_filter_space(space_or_nil)
-      |> maybe_filter_video_status(video_status)
       |> join(:left, [run], step_run in StepRun, on: step_run.flow_run_id == run.id)
       |> select([run, step_run], %{
         executing:
@@ -536,14 +566,36 @@ defmodule MaveCore.Flow.Diagnostics do
     end)
   end
 
+  defp maybe_filter_step_type(query, nil), do: query
+
+  defp maybe_filter_step_type(query, type) do
+    matching = from s in StepRun, where: s.step_type == ^type, select: s.flow_run_id
+    where(query, [run], run.id in subquery(matching))
+  end
+
+  @doc "Rolling performance across all runs, independent of history filters and pagination."
+  def performance_overview do
+    now = DateTime.utc_now() |> DateTime.truncate(:second)
+    since = DateTime.add(now, -@default_since_hours, :hour)
+    performance_overview(nil, since, @default_since_hours, now)
+  end
+
+  @doc "Completed FFmpeg workloads since the start of the selected performance period."
+  def encoding_performance(%DateTime{} = since), do: performance_ffmpeg_metrics(nil, since)
+
   defp performance_summary(space_or_nil, since, since_hours, now) do
+    space_or_nil
+    |> performance_overview(since, since_hours, now)
+    |> Map.put(:ffmpeg_metrics, performance_ffmpeg_metrics(space_or_nil, since))
+  end
+
+  defp performance_overview(space_or_nil, since, since_hours, now) do
     %{
       since: since,
       since_hours: since_hours,
       runs: performance_run_summary(space_or_nil, since),
-      throughput: throughput_buckets(space_or_nil, since, since_hours, now),
-      step_metrics: performance_step_metrics(space_or_nil, since),
-      ffmpeg_metrics: performance_ffmpeg_metrics(space_or_nil, since)
+      throughput: throughput_buckets(space_or_nil, since, now),
+      step_metrics: performance_step_metrics(space_or_nil, since)
     }
   end
 
@@ -628,7 +680,7 @@ defmodule MaveCore.Flow.Diagnostics do
     }
   end
 
-  defp throughput_buckets(space_or_nil, since, since_hours, now) do
+  defp throughput_buckets(space_or_nil, since, now) do
     rows =
       Run
       |> where([run], run.inserted_at >= ^since)
@@ -644,22 +696,13 @@ defmodule MaveCore.Flow.Diagnostics do
         {bucket_key(row.bucket), %{total: row.total, failed: row.failed}}
       end)
 
-    now
-    |> DateTime.truncate(:second)
-    |> Map.put(:minute, 0)
-    |> Map.put(:second, 0)
-    |> DateTime.add(-(since_hours - 1) * 60 * 60, :second)
-    |> then(fn first_bucket ->
-      Enum.map(0..(since_hours - 1), fn offset ->
-        bucket = DateTime.add(first_bucket, offset * 60 * 60, :second)
-        counts = Map.get(rows, bucket_key(bucket), %{total: 0, failed: 0})
+    # A rolling period has a partial hour at both ends.
+    first = %{DateTime.truncate(since, :second) | minute: 0, second: 0}
 
-        %{
-          bucket: bucket,
-          total: counts.total,
-          failed: counts.failed
-        }
-      end)
+    Enum.map(0..DateTime.diff(now, first, :hour), fn offset ->
+      bucket = DateTime.add(first, offset, :hour)
+      counts = Map.get(rows, bucket_key(bucket), %{total: 0, failed: 0})
+      Map.put(counts, :bucket, bucket)
     end)
   end
 
@@ -667,6 +710,8 @@ defmodule MaveCore.Flow.Diagnostics do
     StepRun
     |> join(:inner, [step_run], run in assoc(step_run, :flow_run))
     |> where([step_run, _run], step_run.inserted_at >= ^since)
+    |> where([step_run], step_run.status in ["succeeded", "failed"])
+    |> where([step_run], not is_nil(step_run.started_at) and not is_nil(step_run.completed_at))
     |> maybe_filter_joined_run_space(space_or_nil)
     |> group_by([step_run, _run], step_run.step_type)
     |> select([step_run, _run], %{
@@ -675,6 +720,12 @@ defmodule MaveCore.Flow.Diagnostics do
       avg_dependency_wait_ms:
         fragment(
           "round(avg(extract(epoch from (? - ?)) * 1000))::bigint",
+          step_run.scheduled_at,
+          step_run.inserted_at
+        ),
+      p95_dependency_wait_ms:
+        fragment(
+          "round((percentile_cont(0.95) within group (order by extract(epoch from (? - ?)) * 1000))::numeric)::bigint",
           step_run.scheduled_at,
           step_run.inserted_at
         ),
@@ -731,6 +782,7 @@ defmodule MaveCore.Flow.Diagnostics do
       step_type: metric.step_type,
       count: metric.count,
       avg_dependency_wait_ms: normalize_ms(metric.avg_dependency_wait_ms),
+      p95_dependency_wait_ms: normalize_ms(metric.p95_dependency_wait_ms),
       avg_queue_wait_ms: normalize_ms(metric.avg_queue_wait_ms),
       p95_queue_wait_ms: normalize_ms(metric.p95_queue_wait_ms),
       avg_execution_ms: normalize_ms(metric.avg_execution_ms),
@@ -1266,8 +1318,14 @@ defmodule MaveCore.Flow.Diagnostics do
   defp run_reason(%Run{status: "failed"}, _failed_step, _stale_step, _active_step, _stale_before),
     do: :failed
 
-  defp run_reason(_run, %StepRun{}, _stale_step, _active_step, _stale_before),
-    do: :failed_step
+  defp run_reason(
+         %Run{status: "succeeded"},
+         %StepRun{},
+         _stale_step,
+         _active_step,
+         _stale_before
+       ),
+       do: :warnings
 
   defp run_reason(_run, _failed_step, %StepRun{}, _active_step, _stale_before),
     do: :stale_step
