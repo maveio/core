@@ -1,12 +1,13 @@
 defmodule MaveCore.Workers.ImageProcessor do
   @moduledoc """
-  Worker module to process video segments into images using FLAME.
+  Processes video segments into still images with an optional frame renderer and FLAME fallback.
   Supports jpg, webp, and avif output formats.
   """
   require Logger
   alias MaveCore.Flow.Steps.Support, as: StepSupport
 
   alias MaveCore.Media.{
+    FrameRenderer,
     ImageGenerationBudget,
     ImageGenerationCoordinator,
     ImageVariantBudget,
@@ -39,7 +40,7 @@ defmodule MaveCore.Workers.ImageProcessor do
 
   @doc """
   Generates an image for a given space, embed, and time.
-  Checks S3 cache first - only generates via FLAME if not already cached.
+  Checks the object cache before requesting a new frame.
   Supports formats: jpg, jpeg, webp, avif (via opts[:format])
   """
   def process(space_hash, embed_hash, time, opts \\ []) do
@@ -206,6 +207,7 @@ defmodule MaveCore.Workers.ImageProcessor do
          opts: canonical_opts,
          source_available: true,
          source_asset_base: asset_base,
+         resolution: variant_resolution,
          variant_path: variant_path,
          segment_info: segment_info
        }}
@@ -263,18 +265,9 @@ defmodule MaveCore.Workers.ImageProcessor do
     )
 
     storage = storage_module()
-    bucket = storage.bucket_for_space(ctx.space_hash, ctx.region)
     format_config = get_format_config(ctx.opts[:format] || "jpg")
 
-    with {:ok, full_data} <-
-           fetch_full_segment_data(
-             storage,
-             bucket,
-             ctx.source_asset_base,
-             ctx.variant_path,
-             ctx.segment_info,
-             ctx.region
-           ),
+    with {:ok, full_data} <- read_segment(ctx, storage),
          {:ok, image_data} <-
            extract_frame(
              full_data,
@@ -283,21 +276,39 @@ defmodule MaveCore.Workers.ImageProcessor do
              ctx.opts,
              format_config
            ) do
-      case storage.put_public(
-             bucket,
-             ctx.output_path,
-             image_data,
-             format_config.content_type,
-             ctx.region
-           ) do
-        {:ok, _} -> {:ok, ctx.output_path, image_data}
-        err -> err
-      end
+      publish(ctx, storage, image_data, format_config.content_type)
     else
       error ->
         Logger.error("Failed to generate image: #{inspect(error)}")
         error
     end
+  end
+
+  defp render_frame(ctx) do
+    format = get_format_config(ctx.opts[:format] || "jpg")
+
+    case FrameRenderer.try_render(ctx, format.ext, fn -> read_segment(ctx, ctx.storage) end) do
+      {:ok, data} -> publish(ctx, ctx.storage, data, format.content_type)
+      :fallback -> generate_via_flame(ctx)
+    end
+  end
+
+  defp publish(ctx, storage, data, content_type) do
+    case storage.put_public(ctx.bucket, ctx.output_path, data, content_type, ctx.region) do
+      {:ok, _} -> {:ok, ctx.output_path, data}
+      err -> err
+    end
+  end
+
+  defp read_segment(ctx, storage) do
+    fetch_full_segment_data(
+      storage,
+      ctx.bucket,
+      ctx.source_asset_base,
+      ctx.variant_path,
+      ctx.segment_info,
+      ctx.region
+    )
   end
 
   defp fetch_full_segment_data(storage, bucket, embed_hash, playlist_path, segment_info, region) do
@@ -331,7 +342,7 @@ defmodule MaveCore.Workers.ImageProcessor do
       {:error, reason} ->
         Logger.warning("S3 check failed: #{inspect(reason)}, falling back to generation")
 
-        generate_via_flame_singleflight(ctx)
+        generate_singleflight(ctx)
     end
   end
 
@@ -357,7 +368,7 @@ defmodule MaveCore.Workers.ImageProcessor do
   end
 
   defp maybe_generate_from_source_playlist(ctx) do
-    generate_via_flame_singleflight(ctx)
+    generate_singleflight(ctx)
   end
 
   defp existing_thumbnail_for_default_request(ctx) do
@@ -440,7 +451,7 @@ defmodule MaveCore.Workers.ImageProcessor do
       {:error, {:flame_execution_failed, reason}}
   end
 
-  defp generate_via_flame_singleflight(ctx) do
+  defp generate_singleflight(ctx) do
     lock_key = image_generation_lock_key(ctx.bucket, ctx.region, ctx.output_path)
     lock_module = image_generation_lock_module()
 
@@ -460,7 +471,7 @@ defmodule MaveCore.Workers.ImageProcessor do
           "Image generation lock failed for #{ctx.output_path}: #{inspect(reason)}, generating without coordination"
         )
 
-        generate_via_flame_from_context(ctx)
+        generate_with_budget(ctx)
     end
   end
 
@@ -471,15 +482,15 @@ defmodule MaveCore.Workers.ImageProcessor do
         {:ok, ctx.output_path, cached_data}
 
       {:error, :not_found} ->
-        Logger.info("Cache miss for #{ctx.output_path}, claimed image generation via FLAME")
-        generate_via_flame_from_context(ctx)
+        Logger.info("Cache miss for #{ctx.output_path}, claimed image generation")
+        generate_with_budget(ctx)
 
       {:error, reason} ->
         Logger.warning(
-          "S3 recheck failed after claiming #{ctx.output_path}: #{inspect(reason)}, generating via FLAME"
+          "S3 recheck failed after claiming #{ctx.output_path}: #{inspect(reason)}, generating image"
         )
 
-        generate_via_flame_from_context(ctx)
+        generate_with_budget(ctx)
     end
   after
     release_image_generation_lock(lock_module, lock_key, owner_id)
@@ -536,10 +547,10 @@ defmodule MaveCore.Workers.ImageProcessor do
 
   # Published thumbnails share cache and in-flight coordination with image
   # requests, but do not consume public generation or variant quotas.
-  defp generate_via_flame_from_context(%{purpose: :published_thumbnail} = ctx),
-    do: generate_via_flame(ctx)
+  defp generate_with_budget(%{purpose: :published_thumbnail} = ctx),
+    do: render_frame(ctx)
 
-  defp generate_via_flame_from_context(ctx) do
+  defp generate_with_budget(ctx) do
     case image_generation_budget_module().reserve(ctx.space_hash, ctx.embed_hash) do
       :ok ->
         generate_with_variant_reservation(ctx)
@@ -578,7 +589,7 @@ defmodule MaveCore.Workers.ImageProcessor do
           "Image variant reservation #{reservation} for #{ctx.space_hash}/#{ctx.embed_hash}/#{ctx.output_path}"
         )
 
-        generate_via_flame(ctx)
+        render_frame(ctx)
 
       {:error, :limit_reached} ->
         {:error, :variant_limit_reached}

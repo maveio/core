@@ -43,6 +43,165 @@ defmodule MaveCore.Workers.ImageProcessorTest do
     def call(_pool, fun), do: fun.()
   end
 
+  defmodule Renderer do
+    @behaviour MaveCore.Media.FrameRenderer
+
+    @impl true
+    def render(request, read_segment) do
+      send(self(), {:render, request})
+
+      case Process.get(:render) do
+        :ok ->
+          send(self(), {:segment, read_segment.()})
+          {:ok, "rendered"}
+
+        :crash ->
+          exit(:timeout)
+
+        :empty ->
+          {:ok, ""}
+
+        _ ->
+          :fallback
+      end
+    end
+  end
+
+  describe "configured frame renderer" do
+    setup do
+      for {key, value} <- [
+            storage_module: FlowStorageAdapterStub,
+            image_frame_renderer: Renderer,
+            image_flame_caller: TimeoutFlameCaller,
+            image_generation_coordinator_module: ClaimingImageGenerationCoordinator
+          ] do
+        original = Application.get_env(:mave_core, key)
+        Application.put_env(:mave_core, key, value)
+        on_exit(fn -> restore_env(key, original) end)
+      end
+
+      FlowStorageAdapterStub.reset!()
+      on_exit(fn -> FlowStorageAdapterStub.reset!() end)
+      region = MaveCore.Spaces.get_region("fast1")
+      bucket = FlowStorageAdapterStub.bucket_for_space("fast1", region)
+      id = "renderer01"
+
+      put = fn key, data ->
+        FlowStorageAdapterStub.put(
+          bucket,
+          id <> "/" <> key,
+          data,
+          "application/octet-stream",
+          region
+        )
+      end
+
+      put.("manifest.json", Jason.encode!(%{video: %{version: 1}}))
+      put_test_playlists(bucket, id, region, "1920x1080")
+
+      put.("v1/720p/playlist.m3u8", """
+      #EXTM3U
+      #EXT-X-MAP:URI="init.mp4"
+      #EXTINF:4.500000,
+      first.m4s
+      #EXTINF:4.500000,
+      second.m4s
+      """)
+
+      put.("v1/720p/init.mp4", "init")
+      put.("v1/720p/second.m4s", "part")
+      %{id: id, store: put, bucket: bucket, region: region}
+    end
+
+    test "uses the selected segment once and reuses the canonical cache", %{id: id} do
+      Process.put(:render, :ok)
+
+      assert {:ok, path, "rendered"} =
+               ImageProcessor.process("fast1", id, 5.029, format: "jpeg", width: 325)
+
+      assert_received {:render,
+                       %{
+                         width: 320,
+                         height: 180,
+                         format: "jpg",
+                         offset_us: 500_000,
+                         version: 1,
+                         purpose: :public_api
+                       }}
+
+      assert_received {:segment, {:ok, "initpart"}}
+      assert {:ok, ^path, "rendered"} = ImageProcessor.process("fast1", id, 5, width: 320)
+      refute_received {:render, _}
+      refute_received {:image_flame_pool, _}
+    end
+
+    test "a saved thumbnail keeps sub-second precision and checks the current version", %{id: id} do
+      Process.put(:render, :ok)
+      assert {:error, :not_found} = ImageProcessor.process_thumbnail("fast1", id, 5.02, "webp", 2)
+      refute_received {:render, _}
+      assert {:ok, _, "rendered"} = ImageProcessor.process_thumbnail("fast1", id, 5.02, "webp", 1)
+
+      assert_received {:render,
+                       %{
+                         width: 1280,
+                         height: 720,
+                         format: "webp",
+                         offset_us: 520_000,
+                         purpose: :published_thumbnail
+                       }}
+    end
+
+    test "a busy or failed renderer falls back without reading the segment", %{id: id} do
+      for mode <- [:fallback, :crash, :empty] do
+        Process.put(:render, mode)
+
+        assert {:error, :generation_in_progress} =
+                 ImageProcessor.process("fast1", id, 5, format: "avif", height: 360)
+
+        assert_received {:render, %{width: 569, height: 320, format: "avif"}}
+        assert_received {:image_flame_pool, _}
+        refute_received {:segment, _}
+      end
+    end
+
+    test "does not dispatch rejected variants", %{id: id} do
+      Application.put_env(:mave_core, :image_variant_budget_module, ExhaustedVariantBudget)
+      assert {:error, :variant_limit_reached} = ImageProcessor.process("fast1", id, 5)
+      refute_received {:render, _}
+    end
+
+    test "respects a small portrait source and an explicit box", ctx do
+      put_test_playlists(ctx.bucket, ctx.id, ctx.region, "540x960")
+      Process.put(:render, :ok)
+      assert {:ok, _, "rendered"} = ImageProcessor.process_thumbnail("fast1", ctx.id, 1, "jpg", 1)
+      assert_received {:render, %{width: 540, height: 960}}
+
+      assert {:ok, _, "rendered"} =
+               ImageProcessor.process("fast1", ctx.id, 1, width: 321, height: 630)
+
+      assert_received {:render, %{width: 320, height: 640}}
+    end
+
+    test "a fallback playlist or a non-local segment stays on the standard path", ctx do
+      ctx.store.("v1/720p/playlist.m3u8", "#EXTM3U\n#EXTINF:4.5,\n../part.m4s\n")
+      assert {:error, :generation_in_progress} = ImageProcessor.process("fast1", ctx.id, 1)
+      assert_received {:image_flame_pool, _}
+      refute_received {:render, _}
+
+      ctx.store.("manifest.json", Jason.encode!(%{video: %{version: 2}}))
+
+      ctx.store.(
+        "playlist.m3u8",
+        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=200000,RESOLUTION=640x360\nsd.m3u8\n"
+      )
+
+      ctx.store.("sd.m3u8", "#EXTM3U\n#EXTINF:4.5,\npart.m4s\n")
+      assert {:error, :generation_in_progress} = ImageProcessor.process("fast1", ctx.id, 1)
+      assert_received {:image_flame_pool, _}
+      refute_received {:render, _}
+    end
+  end
+
   @tag :tmp_dir
   test "timestamp thumbnails respect the long edge and retain small sources", %{tmp_dir: dir} do
     for {key, value} <- [
