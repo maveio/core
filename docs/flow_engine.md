@@ -248,6 +248,61 @@ set `MAVE_YAMNET_DIR` on the worker to a Python virtual environment containing
 checksum in the `yamnet_assets` stage of the Dockerfile. The classifier reads only
 decoded mono PCM from FFmpeg and needs no network access.
 
+## Inspecting runs
+
+Flow administrators can follow work at `/flow/runs`. Each row shows the
+start time in UTC, the embed and space, execution details, step states and
+elapsed time. The duration bar counts overlapping work once. Select a row
+to see failures, active work and the longest execution times. Expand a step
+to inspect its timing, executor and retry options. Select **All steps** for
+the full list. A link to `/flow/runs?run=<id>` opens the run on its page in
+the unfiltered history.
+
+**Performance** covers all runs in the last 24 hours and refreshes once
+per minute. The hourly bars show when runs were created, including failed
+runs in red. Selecting a bar filters the history. History filters leave the
+overview unchanged.
+
+**Step times** ranks finished steps by the 95th percentile of the selected
+duration. **Processing** uses start to finish, **Queue** uses scheduling to
+start, and **Dependencies** uses creation to scheduling. **Total** includes
+both waits. Each sample represents the latest recorded execution of a step.
+Choose a step to filter the history. **Encoding** groups successful FFmpeg
+samples by worker and workload, with other FFmpeg operations listed separately.
+
+Use the issue filter to narrow the history.
+
+* **Blocked videos** shows the latest publication for a video when a required
+  step failed before a successful manifest build. A replacement publication
+  or a manual resolution clears the issue.
+* **Stalled runs** shows queued or running publications with no run or step
+  activity for 30 minutes. Future scheduled work gets the same interval
+  after its scheduled time.
+* **Optional failures** shows successful runs with a failed optional step.
+  Expand the affected step to inspect the error or retry it.
+
+The first two filters exclude deleted videos and spaces, description-only
+jobs and work after publication. The same queries are available through
+`MaveCore.Flow.RunIssues.query/2` with `"blocked"`, `"stalled"` and
+`"warnings"`. They only read persisted state and never start or retry work.
+
+To display a custom worker pool, register a module in
+`:mave_core, :extra_flow_run_sections` as `%{id: "pool", module: MyApp.Pool}`.
+A module exporting `executions/1` receives a map with `:current_user`,
+`:runs` (the visible page) and `:selected_run_id` (or `nil`). Return a map
+keyed by run ID for the overview or by `{run_id, step_id}` for step details.
+Each value can include a short `:label`, `:detail` and `:title`. Step entries
+can also return a rendered HEEx component as `:details`. Query the visible
+IDs together, check access to the underlying data and restrict extra queries
+to the selected run. Return an empty map when no information is available.
+Modules without this callback continue to render as LiveComponents in the
+run panel.
+
+An execution provider can also implement `performance/1`. It receives
+`%{current_user: user, since: start_of_period}` when the **Encoding** panel
+opens or refreshes. Return a rendered HEEx component for the period or
+`nil` for no results or insufficient access.
+
 ## Debugging
 
 For deterministic local tests, provide `source_body` with

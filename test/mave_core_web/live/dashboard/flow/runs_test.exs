@@ -28,20 +28,119 @@ defmodule MaveCoreWeb.Live.Dashboard.Flow.RunsTest do
   setup do
     old_flow_admin_config = Application.get_env(:mave_core, :flow_admin)
     old_inspection_actions = Application.get_env(:mave_core, :flow_runs_inspection_actions)
+    old_sections = Application.get_env(:mave_core, :extra_flow_run_sections)
 
     Application.put_env(:mave_core, :flow_admin, emails: [], email_domains: ["mave.io"])
 
     on_exit(fn ->
       restore_env(:flow_admin, old_flow_admin_config)
       restore_env(:flow_runs_inspection_actions, old_inspection_actions)
+      restore_env(:extra_flow_run_sections, old_sections)
     end)
   end
 
   test "/flow/runs is only available to flow admins", %{conn: conn} do
     {_user, conn} = authenticated_conn(conn, "runs-customer@example.com")
+    Application.put_env(:mave_core, :extra_flow_run_sections, [%{id: "pool", module: __MODULE__}])
 
-    assert {:error, {:live_redirect, %{to: to}}} = live(conn, "/flow/runs")
+    assert {:error, {:live_redirect, %{to: to}}} =
+             live(conn, "/flow/runs?run=#{MaveCore.LegacyShortUUID.generate()}")
+
     assert String.ends_with?(to, "/videos")
+  end
+
+  test "run rows show a stable UTC start time and the worker without opening the steps", %{
+    conn: conn
+  } do
+    {admin, conn} = authenticated_conn(conn, "runs-execution@mave.io")
+    run = create_succeeded_run!(admin.current_space_membership.space.hash, "CustomPool")
+    put_booster_execution!(run.id, %{"executor" => "worker", "encoding_booster_used" => false})
+    Application.put_env(:mave_core, :extra_flow_run_sections, [%{id: "pool", module: __MODULE__}])
+
+    {:ok, view, _} = live(conn, "/flow/runs")
+    selector = "#run-row-#{run.id}"
+
+    assert has_element?(
+             view,
+             selector <> " time[datetime='#{DateTime.to_iso8601(run.started_at)}']",
+             Calendar.strftime(run.started_at, "%d %b %Y")
+           )
+
+    assert has_element?(
+             view,
+             selector <> " time",
+             Calendar.strftime(run.started_at, "%H:%M:%S UTC")
+           )
+
+    assert has_element?(view, selector, "Render pool")
+    assert has_element?(view, selector, "worker-1")
+    refute has_element?(view, selector, "Booster not used")
+    refute has_element?(view, "#run-steps-#{run.id}")
+    view |> element("#toggle-run-#{run.id}") |> render_click()
+    assert has_element?(view, "#run-details #run-step-#{run.id}-manifest", "worker-1")
+    refute has_element?(view, "#flow-runs-table #run-steps-#{run.id}")
+    refute has_element?(view, "#run-step-#{run.id}-manifest", "Booster not used")
+    refute has_element?(view, "#run-step-#{run.id}-source", "Render pool")
+    view |> element("#close-run") |> render_click()
+    refute has_element?(view, "#run-details")
+  end
+
+  def executions(%{runs: runs}) do
+    for run <- runs,
+        run.embed_hash == "CustomPool",
+        key <- [run.id, {run.id, "manifest"}],
+        into: %{} do
+      {key, %{label: "Render pool", detail: "worker-1"}}
+    end
+  end
+
+  test "the row opens a compact view and can switch between all steps and the longest work", %{
+    conn: conn
+  } do
+    {admin, conn} = authenticated_conn(conn, "runs-details@mave.io")
+    space = admin.current_space_membership.space
+    run = create_succeeded_run!(space.hash, "LongRun")
+    other = create_succeeded_run!(space.hash, "SecondRun")
+
+    for index <- 1..6 do
+      start = DateTime.add(run.started_at, 60, :second)
+
+      Repo.insert!(%StepRun{
+        flow_run_id: run.id,
+        step_id: "frame_#{index}",
+        step_type: "media.extract_frame",
+        status: "succeeded",
+        inserted_at: run.started_at,
+        scheduled_at: start,
+        started_at: start,
+        completed_at: DateTime.add(start, index, :second)
+      })
+    end
+
+    {:ok, view, _} = live(conn, "/flow/runs")
+    row = "#run-row-#{run.id}"
+    refute has_element?(view, row <> " .hero-chevron-right")
+    view |> element(row) |> render_click()
+    assert has_element?(view, "#toggle-run-#{run.id}[aria-expanded=true]")
+    assert has_element?(view, "#run-steps-#{run.id}", "Longest steps")
+    assert has_element?(view, "#run-step-#{run.id}-manifest details:not([open]) > summary", "4m")
+    assert has_element?(view, "#run-step-#{run.id}-frame_6 summary", "6s")
+    refute has_element?(view, "#run-step-#{run.id}-frame_1")
+
+    assert has_element?(
+             view,
+             "#run-step-#{run.id}-frame_6 [data-from-ms='60000'][data-to-ms='66000']"
+           )
+
+    view |> element("#toggle-all-steps-#{run.id}") |> render_click()
+    assert has_element?(view, "#run-step-#{run.id}-frame_1 summary", "1s")
+    assert has_element?(view, "#run-step-#{run.id}-frame_1 details #retry-step-#{run.id}-frame_1")
+    view |> element("#run-row-#{other.id}") |> render_click()
+    assert has_element?(view, "#run-steps-#{other.id}")
+    view |> element(row) |> render_click()
+    refute has_element?(view, "#run-step-#{run.id}-frame_1")
+    view |> element(row) |> render_click()
+    refute has_element?(view, "#run-details")
   end
 
   test "closing an unusable source keeps the error in resolved history", %{conn: conn} do
@@ -60,6 +159,92 @@ defmodule MaveCoreWeb.Live.Dashboard.Flow.RunsTest do
     view |> element("#run-errors-#{run.id} button") |> render_click()
     assert has_element?(view, "#error-detail-0", "ffmpeg exited 1")
     refute has_element?(view, "#close-unusable-source")
+  end
+
+  test "issue filters separate blocked publication, inactivity and optional errors", %{conn: conn} do
+    {admin, conn} = authenticated_conn(conn, "runs-issues@mave.io")
+    space = admin.current_space_membership.space
+    blocked = create_failed_run!(space.hash, "BlockedUpload")
+    stalled = create_succeeded_run!(space.hash, "StalledUpload")
+    warning = create_succeeded_run!(space.hash, "OptionalError")
+    old = DateTime.add(DateTime.utc_now(), -31, :minute)
+    stalled |> Run.changeset(%{status: "running", completed_at: nil}) |> Repo.update!()
+
+    update_step_run!(stalled.id, "manifest", %{
+      status: "executing",
+      started_at: old,
+      completed_at: nil
+    })
+
+    import Ecto.Query
+
+    Repo.update_all(from(r in Run, where: r.id == ^stalled.id),
+      set: [updated_at: old, inserted_at: old, started_at: old]
+    )
+
+    Repo.update_all(from(s in StepRun, where: s.flow_run_id == ^stalled.id),
+      set: [updated_at: old, scheduled_at: old, inserted_at: old]
+    )
+
+    Repo.insert!(%StepRun{
+      flow_run_id: warning.id,
+      step_id: "notes",
+      step_type: "ai.describe_video",
+      status: "failed",
+      error: "No notes"
+    })
+
+    {:ok, view, _} = live(conn, "/flow/runs")
+
+    assert has_element?(
+             view,
+             "#filter-issue option[value=all][selected][disabled]",
+             "Filter by issue"
+           )
+
+    refute has_element?(view, "#clear-issue-filter")
+    assert has_element?(view, "#run-row-#{warning.id}", "Warnings")
+    assert has_element?(view, "#step-summary-#{warning.id}", "1 optional")
+    assert has_element?(view, "#step-progress-#{warning.id}-notes.bg-amber-400")
+    refute has_element?(view, "#run-errors-#{warning.id}")
+    view |> element("#run-issue-filter") |> render_change(%{"issue" => "blocked"})
+    assert_patch(view, "/flow/runs?status=blocked")
+    assert has_element?(view, "#filter-issue option[value=blocked][selected]")
+
+    assert has_element?(
+             view,
+             "#filter-issue option[value=all]:not([disabled])",
+             "Clear issue filter"
+           )
+
+    assert has_element?(view, "#run-row-#{blocked.id}")
+    refute has_element?(view, "#run-row-#{warning.id}")
+    refute has_element?(view, "#run-row-#{stalled.id}")
+    render_patch(view, "/flow/runs?status=stalled")
+    assert has_element?(view, "#run-row-#{stalled.id}")
+    refute has_element?(view, "#run-row-#{blocked.id}")
+    render_patch(view, "/flow/runs?status=warnings")
+    assert has_element?(view, "#run-row-#{warning.id}")
+    refute has_element?(view, "#run-row-#{blocked.id}")
+    refute has_element?(view, "#run-row-#{stalled.id}")
+    view |> element("#clear-issue-filter") |> render_click()
+    assert_patch(view, "/flow/runs")
+    assert has_element?(view, "#filter-issue option[value=all][selected]", "Filter by issue")
+    assert has_element?(view, "#run-row-#{blocked.id}")
+    assert has_element?(view, "#run-row-#{stalled.id}")
+    assert has_element?(view, "#run-row-#{warning.id}")
+  end
+
+  test "an empty issue filter is explicit and can be cleared from the dropdown", %{conn: conn} do
+    {admin, conn} = authenticated_conn(conn, "runs-empty-filter@mave.io")
+    success = create_succeeded_run!(admin.current_space_membership.space.hash, "NoProblems")
+    {:ok, view, _} = live(conn, "/flow/runs?status=blocked")
+    assert render(view) =~ "No blocked videos in this selection."
+    refute has_element?(view, "#run-row-#{success.id}")
+    view |> form("#run-issue-filter", issue: "all") |> render_change()
+    assert_patch(view, "/flow/runs")
+    assert has_element?(view, "#run-row-#{success.id}")
+    refute has_element?(view, "#clear-issue-filter")
   end
 
   test "a later successful run removes an old failure from the open failure filter in realtime",
@@ -220,6 +405,10 @@ defmodule MaveCoreWeb.Live.Dashboard.Flow.RunsTest do
     run = create_succeeded_run!(space.hash, "RunTiming")
     {:ok, view, _html} = live(conn, "/flow/runs")
 
+    assert has_element?(view, "#run-row-#{run.id} #run-timing-#{run.id}")
+    refute has_element?(view, "#run-timing-legend-#{run.id}")
+    view |> element("#toggle-run-#{run.id}") |> render_click()
+
     assert has_element?(
              view,
              "#run-timing-legend-#{run.id} [data-phase=deps][title='Dependencies / orchestration']",
@@ -288,26 +477,51 @@ defmodule MaveCoreWeb.Live.Dashboard.Flow.RunsTest do
     refute has_element?(view, "#run-timing-#{run.id} [data-phase=deps]")
   end
 
-  test "performance is collapsed by default and preserves its state while filtering", %{
+  test "performance separates slow work from time spent waiting and leaves history visible", %{
     conn: conn
   } do
     {admin, conn} = authenticated_conn(conn, "runs-calm-admin@mave.io")
-    run = create_failed_run!(admin.current_space_membership.space.hash, "CalmHistory")
+
+    run =
+      create_succeeded_run!(admin.current_space_membership.space.hash, "CalmHistory",
+        seconds: [manifest: 301, dependency: 120, queue: 180]
+      )
+
     {:ok, view, _html} = live(conn, "/flow/runs")
 
     assert has_element?(view, "#run-row-#{run.id}")
-    assert has_element?(view, "#toggle-performance[aria-expanded=false]")
+    assert has_element?(view, "#flow-performance", "Last 24h")
+    assert has_element?(view, "#slowest-step", "10s")
+    assert has_element?(view, "#longest-queue", "3m")
     refute has_element?(view, "#flow-performance-panel")
 
-    view |> element("#toggle-performance") |> render_click()
-    assert has_element?(view, "#flow-performance-panel")
-    view |> element("#video-filter-existing") |> render_click()
-    assert has_element?(view, "#flow-performance-panel")
-    assert has_element?(view, "#toggle-performance[aria-expanded=true]")
+    view |> element("#longest-queue") |> render_click()
+    assert has_element?(view, "#metric-queue[aria-pressed=true]")
+    assert has_element?(view, "#step-ranking a:first-child#inspect-step-manifest-build", "3m")
 
-    view |> element("#toggle-performance") |> render_click()
+    view |> element("#metric-execution") |> render_click()
+    assert has_element?(view, "#step-ranking a:first-child#inspect-step-source-resolve", "10s")
+    assert has_element?(view, "#inspect-step-manifest-build", "1s")
+    view |> element("#metric-dependencies") |> render_click()
+    assert has_element?(view, "#inspect-step-manifest-build", "2m")
+    view |> element("#metric-total") |> render_click()
+    assert has_element?(view, "#inspect-step-manifest-build", "5m 1s")
+    render_click(view, "show_performance", %{"metric" => "unknown"})
+    assert has_element?(view, "#metric-total[aria-pressed=true]")
+
+    view |> element("#close-performance") |> render_click()
     refute has_element?(view, "#flow-performance-panel")
-    assert has_element?(view, "#toggle-performance[aria-expanded=false]")
+    assert has_element?(view, "#run-row-#{run.id}")
+  end
+
+  test "the performance overview handles an empty period", %{conn: conn} do
+    {_admin, conn} = authenticated_conn(conn, "empty-history@mave.io")
+    {:ok, view, _} = live(conn, "/flow/runs")
+    assert has_element?(view, "#slowest-step", "—")
+    view |> element("#show-step-times") |> render_click()
+    assert has_element?(view, "#flow-performance-panel", "No completed steps")
+    view |> element("#performance-encoding") |> render_click()
+    assert has_element?(view, "#encoding-performance", "No completed encodes")
   end
 
   test "/flow/runs renders durable dependency, queue, execution, and total timing data", %{
@@ -327,25 +541,18 @@ defmodule MaveCoreWeb.Live.Dashboard.Flow.RunsTest do
     {:ok, view, html} = live(conn, "/flow/runs")
 
     assert html =~ "Runs"
-    assert html =~ "Timing"
+    assert html =~ "Duration"
     assert html =~ "Performance"
     refute has_element?(view, "#flow-performance-panel")
-    assert has_element?(view, "#toggle-performance[aria-expanded=false]")
-    html = view |> element("#toggle-performance") |> render_click()
-    assert has_element?(view, "#toggle-performance[aria-expanded=true]")
-    assert html =~ "Throughput"
-    assert html =~ "Slowest steps"
-    assert html =~ "Flow p95"
-    assert html =~ "Queue p95"
-    assert html =~ "Exec p95"
-    assert html =~ "Last 24h"
-    assert html =~ "P95 queue"
+    assert has_element?(view, "#flow-performance", "Avg run time")
+    assert has_element?(view, "#longest-queue", "3m")
+    assert has_element?(view, "#slowest-step", "4m")
+    html = view |> element("#show-step-times") |> render_click()
+    assert has_element?(view, "#metric-execution[aria-pressed=true]")
     assert html =~ "inspect-step-manifest-build"
     assert html =~ "FailedRuntime"
     assert has_element?(view, "#step-summary-#{run.id}", "/2 done")
     assert html =~ "total 10m"
-    assert html =~ "Metrics run"
-    assert html =~ "https://grafana.example/runs/#{run.id}"
     assert has_element?(view, "#flow-runs-scroll[phx-hook='preserve_scroll']")
     assert has_element?(view, "#flow-runs-table[role='table']")
     assert has_element?(view, "#toggle-run-#{run.id}")
@@ -355,6 +562,7 @@ defmodule MaveCoreWeb.Live.Dashboard.Flow.RunsTest do
       |> element("#inspect-step-manifest-build")
       |> render_click()
 
+    refute has_element?(view, "#flow-performance-panel")
     assert html =~ "manifest.build"
     assert html =~ "Clear"
     assert html =~ "FailedRuntime"
@@ -368,6 +576,8 @@ defmodule MaveCoreWeb.Live.Dashboard.Flow.RunsTest do
     assert html =~ "inline / api-node-1"
     assert html =~ "flame-runner-a"
     assert html =~ "flame call 4m"
+    assert html =~ "Metrics run"
+    assert html =~ "https://grafana.example/runs/#{run.id}"
     assert html =~ "Metrics manifest"
     assert html =~ "https://grafana.example/steps/manifest"
     assert html =~ "attempt 1"
@@ -476,8 +686,8 @@ defmodule MaveCoreWeb.Live.Dashboard.Flow.RunsTest do
 
     {:ok, view, _html} = live(conn, "/flow/runs?status=succeeded")
 
-    html = view |> element("#toggle-performance") |> render_click()
-    assert html =~ "Encoding performance"
+    html = view |> element("#show-encoding-performance") |> render_click()
+    assert has_element?(view, "#encoding-performance")
     assert html =~ "scaleway-gp1-s"
     assert html =~ "Median speed"
     assert html =~ "Median FFmpeg"
@@ -506,7 +716,7 @@ defmodule MaveCoreWeb.Live.Dashboard.Flow.RunsTest do
 
     step |> StepRun.changeset(%{execution_metadata: metadata}) |> Repo.update!()
     {:ok, view, _html} = live(conn, "/flow/runs")
-    view |> element("#toggle-performance") |> render_click()
+    view |> element("#show-encoding-performance") |> render_click()
     assert has_element?(view, "#encoding-performance", "CPU booster")
     assert has_element?(view, "#encoding-performance", "Hardware not reported")
     refute has_element?(view, "#encoding-performance", "dispatch-worker-hardware")
@@ -552,13 +762,17 @@ defmodule MaveCoreWeb.Live.Dashboard.Flow.RunsTest do
 
     {:ok, view, html} = live(conn, "/flow/runs?status=succeeded")
 
-    assert html =~ "Booster used"
+    assert html =~ "CPU booster"
+    assert has_element?(view, "#run-row-#{used_run.id} .hero-server")
     assert html =~ "Booster → FLAME (busy)"
-    assert html =~ "Booster not used"
+    assert has_element?(view, "#run-row-#{fallback_run.id} .hero-fire")
+    assert has_element?(view, "#run-row-#{fallback_run.id}", "CPU busy")
+    refute html =~ "Booster not used"
+    assert has_element?(view, "#run-row-#{unused_run.id}", "FLAME")
     refute html =~ "~42% encoding (estimated)"
 
     html = render_click(view, "toggle_steps", %{"run-id" => used_run.id})
-    assert html =~ "Booster used"
+    assert html =~ "CPU booster"
     assert html =~ "~2.4× realtime / 24s FFmpeg"
   end
 
@@ -585,9 +799,13 @@ defmodule MaveCoreWeb.Live.Dashboard.Flow.RunsTest do
       "encoding_booster_used" => true
     })
 
-    {:ok, _view, html} = live(conn, "/flow/runs?status=succeeded")
+    {:ok, view, html} = live(conn, "/flow/runs?status=succeeded")
 
-    assert html =~ "GPU Booster used"
+    assert has_element?(view, "#run-row-#{used_run.id}", "GPU booster")
+    assert has_element?(view, "#run-row-#{used_run.id} .hero-bolt")
+    assert has_element?(view, "#run-row-#{fallback_run.id} .hero-server")
+    assert has_element?(view, "#run-row-#{fallback_run.id}", "GPU busy")
+    refute has_element?(view, "#run-row-#{fallback_run.id} .hero-bolt")
     assert html =~ "GPU Booster → CPU Booster (busy)"
   end
 
@@ -631,6 +849,33 @@ defmodule MaveCoreWeb.Live.Dashboard.Flow.RunsTest do
     assert has_element?(view, "#run-row-#{older_run.id}", "failed")
     assert has_element?(view, "#run-row-#{newer_run.id}", "NewerLiveRuntime")
     refute has_element?(view, "#run-row-#{newer_run.id}", "live update failed")
+  end
+
+  test "active rows keep estimates compact and explain the stage in the panel", %{conn: conn} do
+    {admin, conn} = authenticated_conn(conn, "runs-estimate@mave.io")
+    run = create_succeeded_run!(admin.current_space_membership.space.hash, "ActiveEstimate")
+    run |> Run.changeset(%{status: "running", completed_at: nil}) |> Repo.update!()
+    update_step_run!(run.id, "manifest", %{status: "queued", started_at: nil, completed_at: nil})
+
+    update_step_run!(run.id, "source", %{
+      status: "executing",
+      step_type: "media.transcode_h264_ladder",
+      completed_at: nil,
+      execution_metadata: %{
+        "progress" => %{"source" => "encoding_booster", "percent" => 42, "stage" => "transcode"}
+      }
+    })
+
+    {:ok, view, _html} = live(conn, "/flow/runs")
+    active = "#active-step-#{run.id}-source"
+    assert has_element?(view, active, "H.264 ladder")
+    assert has_element?(view, active <> " [title='~42% encoding (estimated)']", "~42%")
+    refute has_element?(view, active, "estimated")
+    refute has_element?(view, "#step-summary-#{run.id}", "waiting")
+    view |> element("#toggle-run-#{run.id}") |> render_click()
+    assert has_element?(view, "#run-step-#{run.id}-source summary", "~42%")
+    assert has_element?(view, "#run-step-#{run.id}-source", "~42% encoding (estimated)")
+    assert has_element?(view, "#run-step-#{run.id}-manifest", "queued")
   end
 
   test "interleaved progress stays with the matching video and domain", %{conn: conn} do
@@ -699,16 +944,68 @@ defmodule MaveCoreWeb.Live.Dashboard.Flow.RunsTest do
     assert has_element?(view, "#active-step-#{first.id}-manifest", "55%")
   end
 
+  test "a new upload appears in the live history without a reload", %{conn: conn} do
+    {admin, conn} = authenticated_conn(conn, "runs-started@mave.io")
+    space = admin.current_space_membership.space
+    ensure_run_embed!(space.hash, "StartedLive")
+    {:ok, template} = Flow.create_template(%{"slug" => "started_live", "name" => "Live"})
+    {:ok, _} = Flow.create_version(template.id, %{"definition" => @definition})
+    {:ok, view, _} = live(conn, "/flow/runs")
+    {:ok, failed, _} = live(conn, "/flow/runs?status=failed")
+
+    {:ok, run} =
+      Flow.start_run(template.slug, %{"space_hash" => space.hash, "embed_hash" => "StartedLive"},
+        enqueue: false
+      )
+
+    render(view)
+    assert has_element?(view, "#run-row-#{run.id}", "StartedLive")
+    refute has_element?(failed, "#run-row-#{run.id}")
+    Flow.Events.broadcast_updated(run.id, %{"status" => "running"})
+    assert length(Regex.scan(~r/id="run-row-#{run.id}"/, render(view))) == 1
+
+    view |> element("#toggle-run-#{run.id}") |> render_click()
+    ensure_run_embed!(space.hash, "NextLive")
+
+    {:ok, next} =
+      Flow.start_run(template.slug, %{"space_hash" => space.hash, "embed_hash" => "NextLive"},
+        enqueue: false
+      )
+
+    render(view)
+    assert has_element?(view, "#run-steps-#{run.id}")
+    refute has_element?(view, "#run-row-#{next.id}")
+    view |> element("#close-run") |> render_click()
+    assert has_element?(view, "#run-row-#{next.id}")
+  end
+
+  test "a direct link opens its real page and preserves every other row", %{conn: conn} do
+    {admin, conn} = authenticated_conn(conn, "runs-link@mave.io")
+    space = admin.current_space_membership.space
+    older = create_failed_run!(space.hash, "Old")
+    for i <- 1..25, do: create_succeeded_run!(space.hash, "Recent#{i}")
+    {:ok, view, html} = live(conn, "/flow/runs?run=#{older.id}")
+    assert has_element?(view, "#run-details #run-steps-#{older.id}")
+    assert length(Regex.scan(~r/id="run-row-/, html)) == 1
+    view |> element("#close-run") |> render_click()
+    html = render_click(view, "previous_page", %{})
+    refute has_element?(view, "#run-row-#{older.id}")
+    assert length(Regex.scan(~r/id="run-row-/, html)) == 25
+  end
+
   test "/flow/runs ignores realtime updates for runs outside the current page", %{conn: conn} do
     {admin, conn} = authenticated_conn(conn, "runs-offscreen-update-admin@mave.io")
     space = admin.current_space_membership.space
 
+    offscreen_run = create_succeeded_run!(space.hash, "OffscreenLiveRuntime")
+    for i <- 1..24, do: create_succeeded_run!(space.hash, "History#{i}")
     visible_run = create_succeeded_run!(space.hash, "VisibleLiveRuntime")
     {:ok, view, html} = live(conn, "/flow/runs")
 
     assert html =~ visible_run.id
 
-    offscreen_run = create_succeeded_run!(space.hash, "OffscreenLiveRuntime")
+    refute html =~ offscreen_run.id
+    Flow.Events.broadcast_updated(offscreen_run.id, %{"status" => "running"})
     Flow.Events.broadcast_updated(offscreen_run.id, %{"status" => "succeeded"})
 
     html = render(view)
@@ -767,7 +1064,6 @@ defmodule MaveCoreWeb.Live.Dashboard.Flow.RunsTest do
 
     assert html =~ "BucketRuntime"
     assert html =~ "OldBucketRuntime"
-    view |> element("#toggle-performance") |> render_click()
     assert has_element?(view, "##{bucket_id}")
 
     html =
@@ -779,6 +1075,15 @@ defmodule MaveCoreWeb.Live.Dashboard.Flow.RunsTest do
     assert html =~ "Clear time"
     assert html =~ "BucketRuntime"
     refute html =~ "OldBucketRuntime"
+    assert has_element?(view, "##{bucket_id}[aria-current=true]")
+    assert has_element?(view, "nav[aria-label='Run status'] a:first-child span:last-child", "1")
+
+    send(view.pid, :refresh_dashboard)
+    assert has_element?(view, "##{bucket_id}[aria-current=true]")
+    view |> element("##{bucket_id}") |> render_click()
+    refute has_element?(view, "#clear-time-filter")
+    assert has_element?(view, "#flow-runs-table", "OldBucketRuntime")
+    assert has_element?(view, "nav[aria-label='Run status'] a:first-child span:last-child", "2")
   end
 
   defp authenticated_conn(conn, email) do

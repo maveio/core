@@ -4,25 +4,36 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
   use MaveCoreWeb, :live_view
 
   import MaveCoreWeb.DashboardComponents
+  import MaveCoreWeb.Dashboard.Flow.RunFormat
 
   alias MaveCore.Flow.Admin
   alias MaveCore.Flow.Diagnostics
   alias MaveCore.Flow.Events, as: FlowEvents
   alias MaveCore.Flow.Resolution
-  alias MaveCoreWeb.Dashboard.Flow.RunTiming
+  alias MaveCoreWeb.Dashboard.Flow.{RunPerformance, RunTiming}
   alias MaveCoreWeb.DashboardRoutes
   alias Phoenix.LiveView.JS
 
   @per_page 25
-  @statuses ~w(all queued running succeeded failed resolved cancelled)
+  @step_preview_limit 5
+  @issues ~w(blocked stalled warnings)
+  @statuses ~w(all queued running succeeded failed resolved cancelled) ++ @issues
 
   def mount(_params, _session, socket) do
+    {execution_sections, sections} =
+      :mave_core
+      |> Application.get_env(:extra_flow_run_sections, [])
+      |> Enum.split_with(fn %{module: module} ->
+        Code.ensure_loaded?(module) and function_exported?(module, :executions, 1)
+      end)
+
     {:ok,
      socket
      |> assign(:page_title, gettext("Runs"))
      |> assign(:operations_enabled, Admin.dashboard_enabled_for?(socket.assigns.current_user))
      |> assign(:operations, nil)
-     |> assign(:performance_open, false)
+     |> assign(:breakdown, nil)
+     |> assign(:encoding, nil)
      |> assign(:error_details, nil)
      |> assign(:retrying, nil)
      |> assign(:recovering, nil)
@@ -32,17 +43,29 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
      |> assign(:video_status, "existing")
      |> assign(:step_type, nil)
      |> assign(:time_window, nil)
-     |> assign(:expanded_run_ids, MapSet.new())
-     |> assign(:extra_run_sections, Application.get_env(:mave_core, :extra_flow_run_sections, []))
+     |> assign(:selected_run_id, nil)
+     |> assign(:all_steps, false)
+     |> assign(:pending_new_runs, false)
+     |> assign(:execution_sections, execution_sections)
+     |> assign(:extra_run_sections, sections)
      |> maybe_subscribe_flow_events()}
   end
 
   def handle_params(params, _url, socket) do
     if socket.assigns.operations_enabled do
+      {params, selected} = selected_run_params(params)
+      status = parse_status(params["status"])
+
       {:noreply,
        socket
-       |> assign(:status, parse_status(params["status"]))
-       |> assign(:video_status, parse_video_status(params["video_status"]))
+       |> assign_new(:performance, &Diagnostics.performance_overview/0)
+       |> assign(:breakdown, nil)
+       |> assign(:encoding, nil)
+       |> assign(:selected_run_id, selected)
+       |> assign(:all_steps, false)
+       |> assign(:error_details, nil)
+       |> assign(:status, status)
+       |> assign(:video_status, video_filter(status, params["video_status"]))
        |> assign(:step_type, parse_step_type(params["step_type"]))
        |> assign(:time_window, parse_time_window(params["time_from"], params["time_to"]))
        |> load_operations(parse_page(params["page"]))}
@@ -50,6 +73,38 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
       {:noreply,
        push_navigate(socket, to: DashboardRoutes.videos_path(socket.assigns.current_space))}
     end
+  end
+
+  defp selected_run_params(%{"run" => id} = params) do
+    with {:ok, id} <- MaveCore.LegacyShortUUID.cast(id),
+         page when is_integer(page) <- Diagnostics.global_run_page(id, @per_page) do
+      {%{"page" => to_string(page), "video_status" => "all"}, id}
+    else
+      _ -> {params, nil}
+    end
+  end
+
+  defp selected_run_params(params), do: {params, nil}
+
+  def handle_info(:refresh_dashboard, socket) do
+    Process.send_after(self(), :refresh_dashboard, :timer.minutes(1))
+
+    socket = assign(socket, :performance, Diagnostics.performance_overview())
+    socket = if socket.assigns.breakdown == "encoding", do: load_encoding(socket), else: socket
+
+    if socket.assigns.status in @issues && !socket.assigns.selected_run_id do
+      {:noreply, load_operations(socket, socket.assigns.page)}
+    else
+      {:noreply, socket}
+    end
+  end
+
+  def handle_info(
+        {:flow_run_updated, %{"status" => state}},
+        %{assigns: %{status: filter, selected_run_id: nil, operations_enabled: true}} = socket
+      )
+      when filter in @issues and state in ["succeeded", "failed", "cancelled"] do
+    {:noreply, load_operations(socket, socket.assigns.page)}
   end
 
   def handle_info(
@@ -82,6 +137,14 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
     {:noreply, socket}
   end
 
+  def handle_event("filter_issue", %{"issue" => issue}, socket) when issue in ["all" | @issues] do
+    a = socket.assigns
+    videos = video_filter(issue, a.video_status)
+    {:noreply, push_patch(socket, to: runs_path(1, issue, a.step_type, a.time_window, videos))}
+  end
+
+  def handle_event("filter_issue", _, socket), do: {:noreply, socket}
+
   def handle_event("previous_page", _params, socket) do
     {:noreply,
      push_patch(socket,
@@ -112,8 +175,20 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
      )}
   end
 
-  def handle_event("toggle_performance", _params, socket) do
-    {:noreply, update(socket, :performance_open, &(!&1))}
+  def handle_event(
+        "show_performance",
+        %{"metric" => metric},
+        %{assigns: %{operations_enabled: true}} = socket
+      )
+      when metric in ~w(execution queue dependencies total encoding) do
+    socket = assign(socket, breakdown: metric, selected_run_id: nil, error_details: nil)
+    {:noreply, if(metric == "encoding", do: load_encoding(socket), else: socket)}
+  end
+
+  def handle_event("show_performance", _, socket), do: {:noreply, socket}
+
+  def handle_event("close_performance", _, socket) do
+    {:noreply, assign(socket, breakdown: nil, encoding: nil)}
   end
 
   def handle_event("show_errors", %{"run-id" => run_id} = params, socket) do
@@ -157,7 +232,28 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
   end
 
   def handle_event("toggle_steps", %{"run-id" => run_id}, socket) do
-    {:noreply, update(socket, :expanded_run_ids, &toggle_expanded_run(&1, run_id))}
+    visible = Enum.any?(socket.assigns.operations.attention_runs, &(&1.id == run_id))
+
+    cond do
+      not visible ->
+        {:noreply, socket}
+
+      socket.assigns.selected_run_id == run_id ->
+        handle_event("close_run", %{}, socket)
+
+      true ->
+        {:noreply,
+         assign(socket, selected_run_id: run_id, all_steps: false, breakdown: nil, encoding: nil)}
+    end
+  end
+
+  def handle_event("toggle_all_steps", _params, socket) do
+    {:noreply, update(socket, :all_steps, &(!&1))}
+  end
+
+  def handle_event("close_run", _params, socket) do
+    socket = assign(socket, :selected_run_id, nil)
+    {:noreply, if(socket.assigns.pending_new_runs, do: load_operations(socket, 1), else: socket)}
   end
 
   def handle_event("retry_step", %{"run-id" => run_id, "step-id" => step_id}, socket) do
@@ -236,7 +332,50 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
     end
   end
 
+  defp load_encoding(socket) do
+    since = socket.assigns.performance.since
+    context = %{current_user: socket.assigns.current_user, since: since}
+
+    sections =
+      for %{module: module} <- socket.assigns.execution_sections,
+          function_exported?(module, :performance, 1),
+          section = module.performance(context),
+          do: section
+
+    assign(socket, :encoding, %{
+      sections: sections,
+      metrics: Diagnostics.encoding_performance(since)
+    })
+  end
+
+  # Providers receive only the visible page and can fetch step details for
+  # the selected run in a single batch.
+  defp executions(
+         %{operations_enabled: true, operations: %{attention_runs: [_ | _] = runs}} = assigns
+       ) do
+    context = %{
+      current_user: assigns.current_user,
+      runs: runs,
+      selected_run_id: assigns.selected_run_id
+    }
+
+    Enum.reduce(assigns.execution_sections, %{}, fn %{module: module}, acc ->
+      Map.merge(acc, module.executions(context))
+    end)
+  end
+
+  defp executions(_), do: %{}
+
   def render(assigns) do
+    selected = Enum.find(assigns.operations.attention_runs, &(&1.id == assigns.selected_run_id))
+
+    assigns =
+      assign(assigns,
+        executions: executions(assigns),
+        selected_run: selected,
+        issue_active: assigns.status in @issues
+      )
+
     ~H"""
     <div class="h-full flex flex-col">
       <.title title={gettext("Runs")} />
@@ -244,11 +383,129 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
       <div
         id="flow-runs-scroll"
         phx-hook="preserve_scroll"
-        class="min-h-0 flex-1 overflow-y-auto"
+        class="@container min-h-0 flex-1 overflow-y-auto"
       >
-        <div class="max-w-screen-xl px-16 mx-auto pt-8 pb-24">
-          <div class="flex flex-wrap items-center justify-between gap-3">
-            <nav aria-label={gettext("Run status")} class="flex flex-wrap items-center gap-1">
+        <div class="mx-auto max-w-[100rem] px-3 pb-24 pt-6 @md:px-5 @3xl:px-8">
+          <RunPerformance.overview
+            performance={@performance}
+            time_window={@time_window}
+            filter_path={fn window -> runs_path(1, @status, @step_type, window, @video_status) end}
+          />
+          <div class="mt-6 flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-3">
+              <h2 class="text-sm font-medium text-stone-700">{gettext("Run history")}</h2>
+              <.form for={%{}} id="run-issue-filter" phx-change="filter_issue" class="relative">
+                <MaveCoreWeb.DashboardComponents.icon
+                  name="hero-funnel"
+                  class="pointer-events-none absolute left-2 top-1/2 size-3.5 -translate-y-1/2 text-stone-400"
+                />
+                <select
+                  id="filter-issue"
+                  name="issue"
+                  aria-label={gettext("Filter by issue")}
+                  class={[
+                    "cursor-pointer appearance-none rounded-md border-0 py-1.5 pl-7 pr-6 text-xs font-medium",
+                    if(@issue_active,
+                      do: "bg-blue-50 text-blue-700",
+                      else: "bg-stone-100 text-stone-600"
+                    )
+                  ]}
+                >
+                  <option value="all" selected={!@issue_active} disabled={!@issue_active}>
+                    {if @issue_active,
+                      do: gettext("Clear issue filter"),
+                      else: gettext("Filter by issue")}
+                  </option>
+                  <option value="blocked" selected={@status == "blocked"}>
+                    {gettext("Blocked videos")}
+                  </option>
+                  <option value="stalled" selected={@status == "stalled"}>
+                    {gettext("Stalled runs")}
+                  </option>
+                  <option value="warnings" selected={@status == "warnings"}>
+                    {gettext("Optional failures")}
+                  </option>
+                </select>
+                <MaveCoreWeb.DashboardComponents.icon
+                  name="hero-chevron-down"
+                  class="pointer-events-none absolute right-2 top-1/2 size-3 -translate-y-1/2 text-stone-400"
+                />
+              </.form>
+              <.link
+                :if={@issue_active}
+                id="clear-issue-filter"
+                patch={runs_path(1, "all", @step_type, @time_window, @video_status)}
+                aria-label={gettext("Clear issue filter")}
+                title={gettext("Clear issue filter")}
+                class="-ml-2 inline-flex size-7 items-center justify-center rounded-md text-stone-500 hover:bg-stone-100 hover:text-stone-800"
+              >
+                <MaveCoreWeb.DashboardComponents.icon name="hero-x-mark" class="size-4" />
+              </.link>
+            </div>
+            <nav
+              :if={@status not in ["blocked", "stalled"]}
+              aria-label={gettext("Filter run history by video")}
+              class="flex flex-wrap gap-1"
+            >
+              <.link
+                :for={
+                  {label, value} <- [
+                    {gettext("Not deleted"), "existing"},
+                    {gettext("Deleted"), "deleted"},
+                    {gettext("All videos"), "all"}
+                  ]
+                }
+                id={"video-filter-#{value}"}
+                patch={runs_path(1, @status, @step_type, @time_window, value)}
+                aria-current={if @video_status == value, do: "true", else: nil}
+                class={[
+                  "rounded-md px-2 py-1.5 text-xs transition @md:px-3",
+                  @video_status == value && "bg-stone-100 font-medium text-stone-700",
+                  @video_status != value && "text-stone-500 hover:bg-stone-100 hover:text-stone-700"
+                ]}
+              >
+                {label}
+              </.link>
+            </nav>
+          </div>
+
+          <div
+            :if={@step_type}
+            class="mt-2 inline-flex items-center gap-3 rounded bg-stone-100 px-2.5 py-1.5 text-xs"
+          >
+            <div class="min-w-0 text-stone-500">
+              <span title={@step_type}>{step_name(%{step_type: @step_type})}</span>
+            </div>
+            <.link
+              patch={runs_path(1, @status, nil, @time_window, @video_status)}
+              id="clear-step-filter"
+              class="text-xs text-blue-500 hover:text-blue-600"
+            >
+              {gettext("Clear step")}
+            </.link>
+          </div>
+
+          <div
+            :if={@time_window}
+            class="mt-2 inline-flex items-center gap-3 rounded bg-stone-100 px-2.5 py-1.5 text-xs"
+          >
+            <div class="min-w-0 text-stone-500">
+              <span class="font-mono">{time_window_label(@time_window)}</span>
+            </div>
+            <.link
+              patch={runs_path(1, @status, @step_type, nil, @video_status)}
+              id="clear-time-filter"
+              class="text-xs text-blue-500 hover:text-blue-600"
+            >
+              {gettext("Clear time")}
+            </.link>
+          </div>
+
+          <div class="mt-2 grid grid-cols-4 items-stretch gap-1 @3xl:flex @3xl:flex-wrap @3xl:items-center @3xl:gap-3">
+            <nav
+              aria-label={gettext("Run status")}
+              class="contents @3xl:flex @3xl:flex-wrap @3xl:items-center @3xl:gap-1"
+            >
               <.ops_stat
                 label={gettext("All runs")}
                 value={@operations.status_counts.total}
@@ -301,167 +558,88 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
                 active={@status == "cancelled"}
               />
             </nav>
-
-            <button
-              id="toggle-performance"
-              type="button"
-              phx-click="toggle_performance"
-              aria-expanded={to_string(@performance_open)}
-              aria-controls="flow-performance-panel"
-              class="inline-flex cursor-pointer items-center gap-1.5 text-xs text-stone-400 transition hover:text-stone-600"
-            >
-              <MaveCoreWeb.DashboardComponents.icon name="hero-chart-bar" class="size-4" />
-              {gettext("Performance")}
-              <MaveCoreWeb.DashboardComponents.icon
-                name="hero-chevron-down"
-                class={["size-3 transition-transform", @performance_open && "rotate-180"]}
-              />
-            </button>
-          </div>
-
-          <div :if={@performance_open} id="flow-performance-panel" class="mt-4">
-            <.performance_panel
-              performance={@operations.performance}
-              status={@status}
-              selected_step_type={@step_type}
-              selected_time_window={@time_window}
-              video_status={@video_status}
-            />
-          </div>
-
-          <div
-            :if={@step_type}
-            class="mt-3 inline-flex items-center gap-3 rounded bg-stone-100 px-2.5 py-1.5 text-xs"
-          >
-            <div class="min-w-0 text-stone-500">
-              <span class="font-mono">{@step_type}</span>
-            </div>
-            <.link
-              patch={runs_path(1, @status, nil, @time_window, @video_status)}
-              class="text-xs text-blue-500 hover:text-blue-600"
-            >
-              {gettext("Clear")}
-            </.link>
-          </div>
-
-          <div
-            :if={@time_window}
-            class="mt-3 inline-flex items-center gap-3 rounded bg-stone-100 px-2.5 py-1.5 text-xs"
-          >
-            <div class="min-w-0 text-stone-500">
-              <span class="font-mono">{time_window_label(@time_window)}</span>
-            </div>
-            <.link
-              patch={runs_path(1, @status, @step_type, nil, @video_status)}
-              class="text-xs text-blue-500 hover:text-blue-600"
-            >
-              {gettext("Clear")}
-            </.link>
-          </div>
-
-          <div class="mt-6 flex flex-wrap items-center justify-between gap-3">
-            <h2 class="text-sm font-medium text-stone-600">{gettext("Run history")}</h2>
-            <nav aria-label={gettext("Filter run history by video")} class="flex flex-wrap gap-2">
-              <.link
-                :for={
-                  {label, value} <- [
-                    {gettext("Not deleted"), "existing"},
-                    {gettext("Deleted"), "deleted"},
-                    {gettext("All videos"), "all"}
-                  ]
-                }
-                id={"video-filter-#{value}"}
-                patch={runs_path(1, @status, @step_type, @time_window, value)}
-                aria-current={if @video_status == value, do: "true", else: nil}
-                class={[
-                  "rounded-md px-3 py-1.5 text-xs transition",
-                  @video_status == value && "bg-blue-50 text-blue-600",
-                  @video_status != value && "text-stone-400 hover:bg-stone-100 hover:text-stone-600"
-                ]}
-              >
-                {label}
-              </.link>
-            </nav>
           </div>
 
           <div :if={@operations.attention_runs == []} class="mt-6">
-            <.info_box>{gettext("No runs match your current filter.")}</.info_box>
+            <.info_box>{empty_history(@status)}</.info_box>
           </div>
 
           <.data_table_grid
             :if={@operations.attention_runs != []}
             id="flow-runs-table"
-            class="mt-6"
+            class="mt-3"
+            header_class="@4xl:grid"
             columns={flow_runs_grid_columns()}
-            aria-label={gettext("Flow runs requiring attention")}
+            aria-label={gettext("Run history")}
           >
             <:header>
-              <.data_table_grid_header_cell>{gettext("State")}</.data_table_grid_header_cell>
-              <.data_table_grid_header_cell>{gettext("Space")}</.data_table_grid_header_cell>
-              <.data_table_grid_header_cell>{gettext("Video")}</.data_table_grid_header_cell>
+              <.data_table_grid_header_cell>{gettext("Status")}</.data_table_grid_header_cell>
+              <.data_table_grid_header_cell>{gettext("Started")}</.data_table_grid_header_cell>
+              <.data_table_grid_header_cell>{gettext("Embed / Space")}</.data_table_grid_header_cell>
+              <.data_table_grid_header_cell>{gettext("Encoding")}</.data_table_grid_header_cell>
               <.data_table_grid_header_cell>{gettext("Steps")}</.data_table_grid_header_cell>
-              <.data_table_grid_header_cell>{gettext("Timing")}</.data_table_grid_header_cell>
-              <.data_table_grid_header_cell>{gettext("Error")}</.data_table_grid_header_cell>
+              <.data_table_grid_header_cell>
+                {gettext("Duration")}
+              </.data_table_grid_header_cell>
             </:header>
 
             <div
               :for={run <- @operations.attention_runs}
               :key={run.id}
               id={"run-entry-#{run.id}"}
-              class="[&:not(:last-child)>[role=row]]:border-b"
+              class="border-b border-stone-100 last:border-b-0"
             >
               <.data_table_grid_row
                 id={"run-row-#{run.id}"}
                 columns={flow_runs_grid_columns()}
+                phx-click="toggle_steps"
+                phx-value-run-id={run.id}
+                aria-current={if @selected_run_id == run.id, do: "true"}
+                class={[
+                  "cursor-pointer items-start gap-y-3 transition-colors",
+                  if(@selected_run_id == run.id,
+                    do: "bg-blue-50/60 shadow-[inset_2px_0_0_var(--color-blue-500)]",
+                    else: "hover:bg-stone-50"
+                  )
+                ]}
               >
-                <.data_table_grid_cell
-                  label={gettext("State")}
-                  content_class="flex min-w-0 items-start gap-2"
-                >
+                <.data_table_grid_cell content_class="min-w-0">
                   <button
                     id={"toggle-run-#{run.id}"}
                     type="button"
                     phx-click="toggle_steps"
                     phx-value-run-id={run.id}
                     aria-controls={"run-steps-#{run.id}"}
-                    aria-expanded={expanded_run?(@expanded_run_ids, run.id)}
-                    class="mt-px flex cursor-pointer h-5 w-5 flex-none items-center justify-center rounded-sm text-stone-300 transition hover:bg-stone-100 hover:text-stone-500"
-                    title={gettext("Steps")}
+                    aria-expanded={to_string(@selected_run_id == run.id)}
+                    class="flex max-w-full cursor-pointer items-center rounded text-left text-xs font-medium"
+                    aria-label={
+                      gettext("Run details for %{id}",
+                        id: run.public_embed_id || run.embed_hash || short_id(run.id)
+                      )
+                    }
+                    title={gettext("Run details")}
                   >
-                    <MaveCoreWeb.DashboardComponents.icon
-                      name="hero-chevron-right"
-                      class={[
-                        "size-4 transition-transform",
-                        expanded_run?(@expanded_run_ids, run.id) && "rotate-90"
-                      ]}
-                    />
+                    <span class={["inline-flex items-center gap-1.5", reason_class(run.reason)]}>
+                      <span class={[
+                        "size-1.5 shrink-0 rounded-full",
+                        if(run.reason == :succeeded, do: "bg-emerald-500", else: "bg-current")
+                      ]}></span>
+                      <span class="first-letter:uppercase">{reason_label(run.reason)}</span>
+                    </span>
                   </button>
-                  <div class="min-w-0">
-                    <div class={["text-xs font-medium", reason_class(run.reason)]}>
-                      {reason_label(run.reason)}
-                    </div>
-                    <div
-                      :if={run.published?}
-                      class="mt-1 text-[0.68rem] font-medium text-emerald-500"
-                    >
-                      {gettext("playable · background work")}
-                    </div>
-                    <div class="mt-1 font-mono text-[0.68rem] text-stone-300 select-text">
-                      {short_id(run.id)}
-                    </div>
+                  <div
+                    :if={run.published?}
+                    class="mt-1 pl-3 text-[0.68rem] font-medium text-emerald-600"
+                  >
+                    {gettext("playable · background work")}
                   </div>
                 </.data_table_grid_cell>
 
-                <.data_table_grid_cell label={gettext("Space")}>
-                  <div class="truncate text-stone-700">
-                    {run.space_domain || run.space_hash || "-"}
-                  </div>
-                  <div class="mt-1 font-mono text-[0.68rem] text-stone-300">
-                    {run.space_hash || "-"}
-                  </div>
+                <.data_table_grid_cell class="text-right @4xl:text-left">
+                  <.run_time run={run} />
                 </.data_table_grid_cell>
 
-                <.data_table_grid_cell label={gettext("Video")}>
+                <.data_table_grid_cell class="min-w-0">
                   <span
                     :if={run.video_deleted?}
                     id={"deleted-video-#{run.id}"}
@@ -473,14 +651,13 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
                     embed_hash={run.public_embed_id || run.embed_hash}
                     action={open_action(run)}
                   />
-                  <div class="mt-1 truncate text-xs text-stone-300">
-                    {run.template_slug || gettext("custom")}
-                    <span :if={run.flow_version_number}>v{run.flow_version_number}</span>
+                  <div class="mt-1 truncate text-[0.68rem] text-stone-500" title={run.space_hash}>
+                    {run.space_domain || run.space_hash || "—"}
                   </div>
-                  <div class="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
-                    <.gpu_encoding_booster_badge steps={run.steps} />
-                    <.encoding_booster_badge steps={run.steps} />
-                    <.inspection_actions actions={inspection_actions_for(run)} />
+                  <div
+                    :if={run.reason != :warnings && (run.recoverable? || run.retry_step_id)}
+                    class="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs"
+                  >
                     <button
                       :if={run.recoverable?}
                       id={"recover-run-#{run.id}"}
@@ -506,21 +683,30 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
                   </div>
                 </.data_table_grid_cell>
 
-                <.data_table_grid_cell label={gettext("Steps")}>
+                <.data_table_grid_cell content_class="flex flex-col items-end gap-1 @4xl:items-start">
+                  <.execution_badge execution={@executions[run.id]} />
+                  <.execution_badge
+                    :for={source <- booster_sources(run.steps, @executions[run.id])}
+                    execution={source}
+                  />
+                </.data_table_grid_cell>
+
+                <.data_table_grid_cell>
                   <button
                     id={"step-summary-#{run.id}"}
                     type="button"
+                    tabindex="-1"
                     phx-click="toggle_steps"
                     phx-value-run-id={run.id}
                     aria-controls={"run-steps-#{run.id}"}
-                    aria-expanded={expanded_run?(@expanded_run_ids, run.id)}
-                    class="mb-2 block w-full cursor-pointer text-left text-xs text-stone-500 hover:text-stone-700"
+                    aria-expanded={to_string(@selected_run_id == run.id)}
+                    class="block w-full cursor-pointer text-left text-xs text-stone-500 hover:text-stone-700"
                   >
                     <span
                       id={"step-progress-#{run.id}"}
                       role="img"
                       aria-labelledby={"step-summary-label-#{run.id}"}
-                      class="mb-2 flex h-2 w-full gap-px overflow-hidden rounded-sm"
+                      class="mb-2 mt-1 flex h-1.5 w-full gap-px overflow-hidden rounded-sm bg-stone-100"
                     >
                       <span
                         :for={step <- run.steps}
@@ -530,7 +716,7 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
                         title={"#{step.step_id}: #{step.step_status}"}
                         class={[
                           "h-full min-w-0 flex-1 transition-colors",
-                          step_progress_class(step.step_status)
+                          step_progress_class(display_status(run, step))
                         ]}
                       ></span>
                     </span>
@@ -550,38 +736,50 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
                       </span>
                     </span>
                   </button>
-                  <div :if={run.active_steps != []} class="mb-2 space-y-1">
+                  <div :if={run.active_steps != []} class="mt-1 space-y-1">
                     <div
                       :for={step <- Enum.take(run.active_steps, 3)}
                       :key={step.step_id}
                       id={"active-step-#{run.id}-#{step.step_id}"}
                       class="flex min-w-0 items-center justify-between gap-2 text-xs"
                     >
-                      <span class="truncate text-stone-600">{step.step_id}</span>
-                      <span class="shrink-0 tabular-nums text-blue-500">
-                        {execution_progress_label(step.execution_metadata)}
+                      <span class="truncate text-stone-600" title={step.step_id}>{step_name(step)}</span>
+                      <span
+                        class="shrink-0 tabular-nums text-blue-500"
+                        title={execution_progress_label(step.execution_metadata)}
+                      >
+                        {execution_progress_label(step.execution_metadata, :compact)}
                       </span>
                     </div>
-                    <button
+                    <span
                       :if={length(run.active_steps) > 3}
-                      type="button"
-                      phx-click="toggle_steps"
-                      phx-value-run-id={run.id}
-                      class="cursor-pointer text-xs text-stone-400 hover:text-stone-600"
+                      class="text-xs text-stone-400"
                     >
                       {gettext("+%{count} running", count: length(run.active_steps) - 3)}
-                    </button>
+                    </span>
                   </div>
                 </.data_table_grid_cell>
 
-                <.data_table_grid_cell label={gettext("Timing")} class="text-xs">
+                <.data_table_grid_cell class="text-xs tabular-nums text-stone-600">
                   <.run_timing run={run} />
                 </.data_table_grid_cell>
 
-                <.data_table_grid_cell label={gettext("Error")}>
-                  <div id={"run-errors-#{run.id}"} class="space-y-2 text-xs">
-                    <div :for={error <- Enum.take(run_errors(run), 1)} class="min-w-0">
-                      <div :if={error.step_id} class="mb-0.5 font-mono font-medium text-red-600">
+                <.data_table_grid_cell
+                  :if={run.reason != :warnings && run_errors(run) != []}
+                  class="col-span-full"
+                >
+                  <div
+                    id={"run-errors-#{run.id}"}
+                    class="flex items-center justify-between gap-3 rounded bg-red-50/70 px-3 py-2 text-xs"
+                  >
+                    <div
+                      :for={error <- Enum.take(run_errors(run), 1)}
+                      class="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 @3xl:flex-nowrap"
+                    >
+                      <div
+                        :if={error.step_id}
+                        class="max-w-full shrink-0 truncate font-mono text-[0.68rem] text-red-700"
+                      >
                         {error.step_id}
                       </div>
                       <.error_preview
@@ -596,142 +794,36 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
                       type="button"
                       phx-click="show_errors"
                       phx-value-run-id={run.id}
-                      class="cursor-pointer text-stone-400 hover:text-red-600"
+                      class="shrink-0 cursor-pointer text-red-600 hover:text-red-700"
                     >
                       {gettext("+%{count} more", count: length(run_errors(run)) - 1)}
                     </button>
-                    <span :if={run_errors(run) == []} class="text-stone-300">-</span>
                   </div>
                 </.data_table_grid_cell>
               </.data_table_grid_row>
-
-              <div
-                :if={expanded_run?(@expanded_run_ids, run.id)}
-                id={"run-steps-#{run.id}"}
-                class="border-b border-stone-200/40 bg-stone-50/60 px-6 py-3 last:border-b-0"
-              >
-                <div class="pl-7">
-                  <.live_component
-                    :for={section <- @extra_run_sections}
-                    module={section.module}
-                    id={"#{section.id}-#{run.id}"}
-                    run={run}
-                    current_user={@current_user}
-                  />
-                  <.data_table_grid
-                    columns={flow_run_steps_grid_columns()}
-                    class="rounded-sm shadow-none ring-stone-200/70"
-                    aria-label={gettext("Run steps")}
-                  >
-                    <:header>
-                      <.data_table_grid_header_cell>
-                        {gettext("Step")}
-                      </.data_table_grid_header_cell>
-                      <.data_table_grid_header_cell>
-                        {gettext("State")}
-                      </.data_table_grid_header_cell>
-                      <.data_table_grid_header_cell>
-                        {gettext("Timing / Executor")}
-                      </.data_table_grid_header_cell>
-                      <.data_table_grid_header_cell>
-                        {gettext("Error")}
-                      </.data_table_grid_header_cell>
-                    </:header>
-                    <.data_table_grid_row
-                      :for={step <- run.steps}
-                      id={"run-step-#{run.id}-#{step.step_id}"}
-                      columns={flow_run_steps_grid_columns()}
-                      class={[
-                        "text-xs",
-                        @step_type == step.step_type && "bg-blue-50/60"
-                      ]}
-                    >
-                      <.data_table_grid_cell label={gettext("Step")}>
-                        <div class="truncate text-sm text-stone-500">{step.step_type || "-"}</div>
-                        <div class="mt-1 truncate font-mono text-[0.68rem] text-stone-300">
-                          {step.step_id || "-"} - {gettext("attempt")} {step.step_attempt || 0}
-                        </div>
-                        <div class="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1">
-                          <.inspection_actions actions={inspection_actions_for(run, step)} />
-                          <button
-                            :if={not run.video_deleted? and retryable_step?(step)}
-                            id={"retry-step-#{run.id}-#{step.step_id}"}
-                            type="button"
-                            phx-click="retry_step"
-                            phx-value-run-id={run.id}
-                            phx-value-step-id={step.step_id}
-                            class="text-stone-400 hover:text-stone-500 disabled:opacity-40"
-                            disabled={@retrying == {run.id, step.step_id}}
-                          >
-                            {gettext("Retry")}
-                          </button>
-                        </div>
-                      </.data_table_grid_cell>
-                      <.data_table_grid_cell label={gettext("State")}>
-                        <div class={["font-medium", step_status_class(step.step_status)]}>
-                          {step.step_status || "-"}
-                        </div>
-                        <div
-                          :if={execution_progress_percent(step.execution_metadata, step.step_status)}
-                          class="mt-2 text-[0.68rem] text-blue-500"
-                        >
-                          <div class="mb-1">{execution_progress_label(step.execution_metadata)}</div>
-                          <div class="h-1.5 w-24 overflow-hidden rounded-full bg-stone-200">
-                            <div
-                              class="h-full rounded-full bg-blue-500 transition-[width] duration-300"
-                              style={"width: #{execution_progress_percent(step.execution_metadata, step.step_status)}%;"}
-                            >
-                            </div>
-                          </div>
-                        </div>
-                      </.data_table_grid_cell>
-                      <.data_table_grid_cell label={gettext("Timing / Executor")}>
-                        <.timing_bar timing={step} id={"step-timing-#{run.id}-#{step.step_id}"} />
-                        <div class="text-stone-500">{timing_total(step)}</div>
-                        <.timing_legend
-                          timing={step}
-                          id={"step-timing-legend-#{run.id}-#{step.step_id}"}
-                        />
-                        <div class="truncate text-stone-500">
-                          {execution_label(step.execution_metadata)}
-                        </div>
-                        <.encoding_booster_badge
-                          step_type={step.step_type}
-                          execution_metadata={step.execution_metadata}
-                        />
-                        <.gpu_encoding_booster_badge
-                          step_type={step.step_type}
-                          execution_metadata={step.execution_metadata}
-                        />
-                        <div class="mt-1 truncate font-mono text-[0.68rem] text-stone-300">
-                          {execution_detail(step.execution_metadata)}
-                        </div>
-                        <div
-                          :if={ffmpeg_performance_label(step.execution_metadata)}
-                          class="mt-1 truncate text-[0.68rem] text-blue-400"
-                        >
-                          {ffmpeg_performance_label(step.execution_metadata)}
-                        </div>
-                      </.data_table_grid_cell>
-                      <.data_table_grid_cell label={gettext("Error")}>
-                        <.error_preview
-                          :if={step.error}
-                          id={"show-step-error-#{run.id}-#{step.step_id}"}
-                          run_id={run.id}
-                          step_id={step.step_id}
-                          message={step.error}
-                        />
-                        <span :if={is_nil(step.error)} class="text-stone-300">-</span>
-                      </.data_table_grid_cell>
-                    </.data_table_grid_row>
-                  </.data_table_grid>
-                </div>
-              </div>
             </div>
           </.data_table_grid>
         </div>
       </div>
 
+      <RunPerformance.panel
+        :if={@breakdown && !@error_details}
+        performance={@performance}
+        metric={@breakdown}
+        encoding={@encoding}
+        step_type={@step_type}
+        filter_path={fn type -> runs_path(1, @status, type, @time_window, @video_status) end}
+      />
+      <.run_panel
+        :if={@selected_run && !@error_details}
+        run={@selected_run}
+        all_steps={@all_steps}
+        executions={@executions}
+        sections={@extra_run_sections}
+        current_user={@current_user}
+        retrying={@retrying}
+        step_type={@step_type}
+      />
       <.modal
         :if={@error_details}
         id="run-error-details"
@@ -796,12 +888,416 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
     """
   end
 
-  defp flow_runs_grid_columns do
-    "@5xl:grid-cols-[6.5rem_minmax(7rem,0.8fr)_minmax(10rem,1fr)_minmax(11rem,1.1fr)_minmax(7rem,0.7fr)_minmax(13rem,1.4fr)]"
+  defp run_time(assigns) do
+    assigns = assign(assigns, :timestamp, assigns.run.started_at || assigns.run.inserted_at)
+
+    ~H"""
+    <time
+      :if={@timestamp}
+      datetime={DateTime.to_iso8601(@timestamp)}
+      title={if @run.started_at, do: gettext("Started"), else: gettext("Queued")}
+      class="block text-xs tabular-nums text-stone-700"
+    >
+      {Calendar.strftime(@timestamp, "%d %b %Y")}
+      <span class="mt-1 block whitespace-nowrap text-[0.68rem] text-stone-500">
+        {Calendar.strftime(@timestamp, "%H:%M:%S UTC")}
+      </span>
+    </time>
+    """
   end
 
-  defp flow_run_steps_grid_columns do
-    "@5xl:grid-cols-[minmax(13rem,1.1fr)_6rem_minmax(15rem,1.2fr)_minmax(10rem,1fr)]"
+  defp execution_badge(assigns) do
+    ~H"""
+    <div :if={@execution[:label]} class="max-w-full text-right text-xs @4xl:text-left">
+      <div class="flex items-center gap-1 font-medium text-stone-700">
+        <MaveCoreWeb.DashboardComponents.icon
+          name={@execution[:icon] || "hero-cpu-chip"}
+          class="size-3.5 shrink-0 text-stone-400"
+        />
+        <span class="truncate">{@execution.label}</span>
+      </div>
+      <div
+        :if={@execution[:detail]}
+        title={@execution[:title] || @execution.detail}
+        class="mt-1 truncate text-[0.68rem] text-stone-500"
+      >
+        {@execution.detail}
+      </div>
+    </div>
+    """
+  end
+
+  defp run_panel(assigns) do
+    run = assigns.run
+
+    assigns =
+      assign(assigns,
+        groups: Enum.with_index(panel_groups(run, assigns.all_steps)),
+        step_preview_limit: @step_preview_limit,
+        step_count: length(run.steps),
+        step_types: Enum.frequencies_by(run.steps, & &1.step_type),
+        boosters: booster_sources(run.steps, assigns.executions[run.id]),
+        execution: assigns.executions[run.id]
+      )
+
+    ~H"""
+    <.modal
+      id="run-details"
+      show={true}
+      title={gettext("Run details")}
+      compact={true}
+      interactive_background={true}
+      panel_class="relative w-full sm:max-w-[34rem]"
+      on_cancel={JS.push("close_run")}
+    >
+      <button
+        id="close-run"
+        phx-mounted={JS.push_focus() |> JS.focus()}
+        phx-remove={JS.pop_focus()}
+        type="button"
+        phx-click="close_run"
+        aria-label={gettext("Close run details")}
+        class="absolute right-4 top-3.5 flex size-9 cursor-pointer items-center justify-center rounded-md text-stone-500 hover:bg-stone-200"
+      >
+        <MaveCoreWeb.DashboardComponents.icon name="hero-x-mark" class="size-5" />
+      </button>
+      <aside
+        id={"run-steps-#{@run.id}"}
+        aria-label={gettext("Run details")}
+        class="h-full overflow-y-auto overscroll-contain pb-6 text-xs text-stone-600"
+      >
+        <div class="flex items-start justify-between gap-4 py-5">
+          <div class="min-w-0">
+            <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+              <span class="truncate font-mono text-sm text-stone-800 select-text">
+                {@run.public_embed_id || @run.embed_hash || short_id(@run.id)}
+              </span>
+              <span class={["flex items-center gap-1.5 font-medium", reason_class(@run.reason)]}>
+                <span class={[
+                  "size-1.5 rounded-full",
+                  if(@run.reason == :succeeded, do: "bg-emerald-500", else: "bg-current")
+                ]} />
+                <span class="first-letter:uppercase">{reason_label(@run.reason)}</span>
+              </span>
+            </div>
+            <div class="mt-1 truncate text-stone-500">{@run.space_domain || @run.space_hash}</div>
+            <div :if={@run.published?} class="mt-1 text-emerald-600">
+              {gettext("Playable · background work")}
+            </div>
+          </div>
+          <div class="shrink-0 text-right"><.run_time run={@run} /></div>
+        </div>
+
+        <dl class="mb-4 flex gap-x-6 text-stone-500 sm:gap-x-10">
+          <div class="shrink-0">
+            <dt>{gettext("Duration")}</dt>
+            <dd class="mt-1 text-lg font-medium tabular-nums text-stone-800">
+              {format_duration(@run.run_duration_ms)}
+            </dd>
+          </div>
+          <div class="shrink-0">
+            <dt>{gettext("Steps")}</dt>
+            <dd class="mt-1 text-lg font-medium tabular-nums text-stone-800">
+              {step_count(@run.steps, ["succeeded", "skipped"])}<span class="font-normal text-stone-400"> / {@step_count}</span>
+            </dd>
+          </div>
+          <div
+            :if={@execution[:label] || @boosters != []}
+            class="min-w-0"
+          >
+            <dt>{gettext("Encoding")}</dt>
+            <dd class="mt-1 flex min-h-7 flex-wrap items-center gap-1.5">
+              <span
+                :if={@execution[:label]}
+                class="min-w-0 truncate text-sm font-medium text-stone-800"
+                title={@execution[:title] || @execution[:label]}
+              >{@execution[:detail] || @execution[:label]}</span>
+              <.execution_badge :for={source <- @boosters} execution={source} />
+            </dd>
+          </div>
+        </dl>
+        <.run_timing run={@run} details={true} />
+        <div :if={@run.error && !Enum.any?(@run.steps, & &1.error)} class="mt-4">
+          <.error_preview id={"panel-error-#{@run.id}"} run_id={@run.id} message={@run.error} />
+        </div>
+        <div id={"panel-steps-#{@run.id}"} class="mt-5">
+          <section :for={{{heading, steps}, index} <- @groups} class="mb-4">
+            <div class="flex min-h-10 items-center justify-between gap-2 border-b border-stone-200">
+              <h3 class="font-medium text-sm text-stone-800">{heading}</h3>
+              <button
+                :if={index == 0 && @step_count > @step_preview_limit}
+                id={"toggle-all-steps-#{@run.id}"}
+                type="button"
+                phx-click="toggle_all_steps"
+                aria-expanded={to_string(@all_steps)}
+                aria-controls={"panel-steps-#{@run.id}"}
+                class="cursor-pointer rounded-md bg-stone-100 px-2.5 py-1.5 text-xs font-medium text-stone-600 hover:bg-stone-200"
+              >{if @all_steps,
+                do: gettext("Overview"),
+                else: gettext("All steps (%{count})", count: @step_count)}</button>
+            </div>
+            <ol class="divide-y divide-stone-100">
+              <li
+                :for={step <- steps}
+                :key={step.step_id}
+                id={"run-step-#{@run.id}-#{step.step_id}"}
+                class={[@step_type == step.step_type && "bg-blue-50/60"]}
+              >
+                <.panel_step
+                  run={@run}
+                  step={step}
+                  label={panel_step_name(step, @step_types)}
+                  execution={@executions[{@run.id, step.step_id}]}
+                  retrying={@retrying}
+                />
+                <.error_preview
+                  :if={step.error}
+                  id={"show-step-error-#{@run.id}-#{step.step_id}"}
+                  run_id={@run.id}
+                  step_id={step.step_id}
+                  message={step.error}
+                />
+              </li>
+            </ol>
+          </section>
+        </div>
+        <.live_component
+          :for={section <- @sections}
+          module={section.module}
+          id={"#{section.id}-#{@run.id}"}
+          run={@run}
+          current_user={@current_user}
+        />
+        <div class="flex flex-wrap items-center gap-x-3 gap-y-2 border-t border-stone-100 py-4 text-[0.68rem] text-stone-500">
+          <span class="min-w-0 truncate">{@run.template_slug || gettext("custom")}<span :if={
+            @run.flow_version_number
+          }> v{@run.flow_version_number}</span></span>
+          <span class="truncate font-mono select-text" title={gettext("Run ID")}>{@run.id}</span>
+          <.inspection_actions actions={inspection_actions_for(@run)} />
+        </div>
+      </aside>
+    </.modal>
+    """
+  end
+
+  defp panel_step(assigns) do
+    step = assigns.step
+
+    assigns =
+      assign(assigns,
+        interval: execution_interval(assigns.run, step),
+        display_status: display_status(assigns.run, step),
+        progress: execution_progress_percent(step.execution_metadata, step.step_status),
+        stopped:
+          assigns.run.status not in ["running", "queued"] &&
+            step.step_status in ["queued", "scheduled"]
+      )
+
+    ~H"""
+    <details
+      id={"step-details-#{@run.id}-#{@step.step_id}"}
+      phx-mounted={JS.ignore_attributes("open")}
+      class="group/step"
+    >
+      <summary class="grid min-h-11 cursor-pointer grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)_3.25rem_1rem] list-none items-center gap-x-2 py-2.5 hover:bg-stone-50 group-open/step:bg-stone-50 sm:gap-x-4 [&::-webkit-details-marker]:hidden">
+        <span class="flex min-w-0 items-center gap-2">
+          <span
+            class={["size-1.5 shrink-0 rounded-full", step_progress_class(@display_status)]}
+            title={@step.step_status}
+          ></span>
+          <span class="truncate font-medium text-stone-700" title={@step.step_id}>{@label}</span>
+        </span>
+        <span
+          :if={@progress}
+          class="flex items-center gap-2 text-blue-600"
+          title={execution_progress_label(@step.execution_metadata)}
+        >
+          <span class="h-1.5 grow overflow-hidden rounded-sm bg-stone-100">
+            <span
+              class="block h-full bg-blue-500 transition-[width] duration-300"
+              style={"width: #{@progress}%"}
+            />
+          </span>
+          {execution_progress_label(@step.execution_metadata, :compact)}
+        </span>
+        <span
+          :if={@interval && !@progress}
+          class="relative h-1.5 overflow-hidden rounded-sm bg-stone-100"
+          title={
+            gettext("Execution %{from}–%{to}",
+              from: format_duration(@interval.from),
+              to: format_duration(@interval.to)
+            )
+          }
+        >
+          <span
+            class={[
+              "absolute inset-y-0 min-w-px rounded-sm",
+              interval_class(@display_status)
+            ]}
+            data-from-ms={@interval.from}
+            data-to-ms={@interval.to}
+            style={"left: #{@interval.left}%; width: #{@interval.width}%"}
+          ></span>
+        </span>
+        <span
+          :if={!@interval && !@progress}
+          class="min-w-0 truncate text-right text-[0.68rem] text-stone-500 first-letter:uppercase"
+        >
+          {if @stopped, do: gettext("Not run"), else: @step.step_status}
+        </span>
+        <span class="text-right tabular-nums text-stone-600" title={gettext("Execution time")}>
+          {format_duration(@step.step_execution_ms)}
+        </span>
+        <span class="flex items-center justify-center text-stone-400 group-hover/step:text-stone-700">
+          <MaveCoreWeb.DashboardComponents.icon
+            name="hero-plus"
+            class="size-3.5 group-open/step:hidden"
+          />
+          <MaveCoreWeb.DashboardComponents.icon
+            name="hero-minus"
+            class="hidden size-3.5 group-open/step:block"
+          />
+        </span>
+        <span class="sr-only">{@step.step_status}</span>
+      </summary>
+      <div class="space-y-3 pb-4 pl-3.5 pr-2 pt-3">
+        <div class="flex flex-wrap items-baseline gap-x-2 gap-y-1 text-[0.68rem] text-stone-500">
+          <span class="max-w-full break-all font-mono select-text" title={@step.step_type}>
+            {@step.step_id}
+          </span>
+          <span class={["first-letter:uppercase", step_status_class(@display_status)]}>{@step.step_status}</span>
+          <span>{gettext("attempt")} {@step.step_attempt || 0}</span>
+          <span :if={@progress} class="text-blue-600">{execution_progress_label(
+            @step.execution_metadata
+          )}</span>
+        </div>
+        <div
+          :if={is_integer(@step.step_ready_total_ms) && !@stopped}
+          class="tabular-nums text-[0.68rem] text-stone-500"
+        >
+          <.timing_bar timing={@step} id={"step-timing-#{@run.id}-#{@step.step_id}"} />
+          <div class="flex flex-wrap items-baseline justify-between gap-x-3">
+            <span>{timing_total(@step)}</span>
+            <.timing_legend timing={@step} id={"step-timing-legend-#{@run.id}-#{@step.step_id}"} />
+          </div>
+        </div>
+        <div>
+          <.step_executor step={@step} execution={@execution} />
+          <div
+            :if={ffmpeg_performance_label(@step.execution_metadata)}
+            class="mt-1 text-[0.68rem] text-stone-500"
+          >
+            {ffmpeg_performance_label(@step.execution_metadata)}
+          </div>
+        </div>
+        <div class="flex flex-wrap items-center gap-3 text-xs">
+          <.inspection_actions actions={inspection_actions_for(@run, @step)} />
+          <button
+            :if={not @run.video_deleted? and retryable_step?(@step)}
+            id={"retry-step-#{@run.id}-#{@step.step_id}"}
+            type="button"
+            phx-click="retry_step"
+            phx-value-run-id={@run.id}
+            phx-value-step-id={@step.step_id}
+            class="ml-auto cursor-pointer rounded-md bg-stone-100 px-2.5 py-1.5 font-medium text-stone-600 hover:bg-stone-200 disabled:opacity-40"
+            disabled={@retrying == {@run.id, @step.step_id}}
+          >{gettext("Retry")}</button>
+        </div>
+      </div>
+    </details>
+    """
+  end
+
+  # Execution time excludes time spent waiting for other, possibly parallel steps.
+  defp panel_groups(%{steps: steps}, true), do: [{gettext("All steps"), steps}]
+
+  defp panel_groups(%{steps: steps}, false) when length(steps) <= @step_preview_limit do
+    [{gettext("Steps"), Enum.sort_by(steps, &step_priority/1)}]
+  end
+
+  defp panel_groups(run, false) do
+    {failed, rest} = Enum.split_with(run.steps, &(&1.step_status == "failed"))
+    {running, rest} = Enum.split_with(rest, &(&1.step_status == "executing"))
+    {selected, rest} = Enum.split_with(rest, &(&1.step_type == run.selected_step_type))
+
+    longest =
+      rest
+      |> Enum.filter(&is_integer(&1.step_execution_ms))
+      |> Enum.sort_by(& &1.step_execution_ms, :desc)
+      |> Enum.take(@step_preview_limit)
+
+    [
+      {if(run.reason == :warnings, do: gettext("Optional failures"), else: gettext("Failed")),
+       Enum.sort_by(failed, &step_priority/1)},
+      {gettext("Running"), running},
+      {gettext("Selected steps"), selected},
+      {gettext("Longest steps"), longest}
+    ]
+    |> Enum.reject(fn {_, steps} -> steps == [] end)
+    |> case do
+      [] -> [{gettext("Steps"), Enum.take(run.steps, @step_preview_limit)}]
+      groups -> groups
+    end
+  end
+
+  defp step_priority(%{step_status: "failed", error: error}),
+    do: if(secondary_error?(error || ""), do: 1, else: 0)
+
+  defp step_priority(%{step_status: "executing"}), do: 2
+  defp step_priority(_), do: 3
+
+  defp panel_step_name(step, counts) do
+    if counts[step.step_type] > 1 do
+      step.step_id
+      |> Phoenix.Naming.humanize()
+      |> String.replace(~r/\b(hls|avif|sd|hd|uhd|webp|h264|hevc|av1)\b/i, &String.upcase/1)
+    else
+      step_name(step)
+    end
+  end
+
+  defp execution_interval(
+         %{started_at: %DateTime{} = start, run_duration_ms: total},
+         %{started_at: %DateTime{} = started_at, step_execution_ms: ms}
+       )
+       when is_integer(total) and total > 0 and is_integer(ms) do
+    from = DateTime.diff(started_at, start, :millisecond) |> max(0) |> min(total)
+    to = min(from + ms, total)
+
+    %{
+      from: from,
+      to: to,
+      left: duration_percent(from, total),
+      width: duration_percent(to - from, total)
+    }
+  end
+
+  defp execution_interval(_, _), do: nil
+
+  defp step_executor(assigns) do
+    assigns =
+      assign(assigns,
+        detail: execution_detail(assigns.step.execution_metadata),
+        label: execution_label(assigns.step.execution_metadata)
+      )
+
+    ~H"""
+    <div class="mt-1 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-[0.68rem] text-stone-500">
+      <span class="sr-only">{gettext("Executor")}</span>
+      <span :if={!@execution[:label] && @label != "-"} class="truncate" title={@label}>{@label}</span>
+      <span :if={@execution[:label] && !@execution[:details]} class="truncate">{@execution.label} · {@execution[
+        :detail
+      ]}</span>
+      <.execution_badge :for={source <- booster_sources([@step], @execution)} execution={source} />
+      <span :if={@detail != "-"} class="truncate" title={@detail}>{@detail}</span>
+    </div>
+    {@execution[:details]}
+    """
+  end
+
+  defp flow_runs_grid_columns do
+    "grid-cols-[minmax(0,1.05fr)_minmax(0,1fr)] @4xl:grid-cols-[7.5rem_7.5rem_minmax(9rem,1.15fr)_minmax(7rem,1fr)_minmax(8rem,1.1fr)_minmax(7rem,1fr)]"
   end
 
   defp retryable_step?(%{step_status: status}) when status in ["failed", "succeeded"], do: true
@@ -821,15 +1317,15 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
       title={@detail}
       aria-current={if @active, do: "page", else: nil}
       class={[
-        "inline-flex items-center gap-2 rounded-md px-3 py-2 text-xs transition",
-        @active && "bg-stone-100 text-stone-700",
-        !@active && "text-stone-400 hover:bg-stone-50 hover:text-stone-600"
+        "inline-flex flex-col-reverse items-center justify-center gap-0.5 rounded-md px-1 py-1 text-[0.68rem] transition @3xl:flex-row @3xl:gap-2 @3xl:px-3 @3xl:py-2 @3xl:text-xs",
+        @active && "bg-stone-100 font-medium text-stone-800",
+        !@active && "text-stone-500 hover:bg-stone-50 hover:text-stone-700"
       ]}
     >
       <span>{@label}</span>
       <span class={[
         "tabular-nums",
-        @tone == "error" && @value > 0 && "text-red-400",
+        @tone == "error" && @value > 0 && "text-red-600",
         @tone != "error" && "text-stone-500"
       ]}>
         {format_count(@value)}
@@ -838,243 +1334,10 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
     """
   end
 
-  attr(:performance, :map, required: true)
-  attr(:status, :string, default: "all")
-  attr(:selected_step_type, :string, default: nil)
-  attr(:selected_time_window, :any, default: nil)
-  attr(:video_status, :string, default: "existing")
-
-  defp performance_panel(assigns) do
-    performance = normalize_performance(assigns.performance)
-
-    assigns =
-      assigns
-      |> assign(:performance, performance)
-      |> assign(:runs, performance.runs)
-      |> assign(:period_label, period_label(performance))
-      |> assign(:throughput_peak, throughput_peak(performance.throughput))
-      |> assign(:queue_bottleneck, top_metric(performance.step_metrics, :p95_queue_wait_ms))
-      |> assign(:execution_bottleneck, top_metric(performance.step_metrics, :p95_execution_ms))
-      |> assign(:visible_step_metrics, Enum.take(performance.step_metrics, 6))
-      |> assign(:visible_ffmpeg_metrics, performance.ffmpeg_metrics)
-
-    ~H"""
-    <div class="mt-6">
-      <div class="grid gap-4 xl:grid-cols-[minmax(18rem,0.85fr)_minmax(26rem,1.15fr)]">
-        <div class="overflow-hidden rounded-md ring-1 ring-stone-200/60 bg-white shadow-sm">
-          <div class="border-b border-stone-200/60 px-4 py-3">
-            <div class="text-sm font-medium text-stone-600">{gettext("Performance")}</div>
-            <div class="mt-1 text-[0.68rem] uppercase tracking-wide text-stone-300">
-              {@period_label}
-            </div>
-          </div>
-          <div class="grid grid-cols-2 divide-x divide-y divide-stone-200/60">
-            <.performance_stat
-              label={gettext("Runs")}
-              value={format_count(@runs.total)}
-              detail={"#{format_count(@runs.succeeded)} #{gettext("ok")} / #{format_count(@runs.failed)} #{gettext("failed")}"}
-            />
-            <.performance_stat
-              label={gettext("Flow p95")}
-              value={format_duration(@runs.p95_duration_ms)}
-              detail={"#{gettext("avg")} #{format_duration(@runs.avg_duration_ms)}"}
-            />
-            <.performance_stat
-              label={gettext("Queue p95")}
-              value={metric_duration(@queue_bottleneck, :p95_queue_wait_ms)}
-              detail={metric_step_type(@queue_bottleneck)}
-            />
-            <.performance_stat
-              label={gettext("Exec p95")}
-              value={metric_duration(@execution_bottleneck, :p95_execution_ms)}
-              detail={metric_step_type(@execution_bottleneck)}
-            />
-          </div>
-        </div>
-
-        <div class="overflow-hidden rounded-md ring-1 ring-stone-200/60 bg-white shadow-sm">
-          <div class="flex items-center justify-between border-b border-stone-200/60 px-4 py-3">
-            <div>
-              <div class="text-sm font-medium text-stone-600">{gettext("Throughput")}</div>
-              <div class="mt-1 text-[0.68rem] uppercase tracking-wide text-stone-300">
-                {@period_label}
-              </div>
-            </div>
-            <div class="text-xs text-stone-300">
-              <.link
-                :if={@selected_time_window}
-                patch={runs_path(1, @status, @selected_step_type, nil, @video_status)}
-                class="mr-3 text-blue-400 hover:text-blue-500"
-              >
-                {gettext("Clear time")}
-              </.link>
-              {format_count(@runs.total)} {gettext("runs")}
-            </div>
-          </div>
-          <div class="px-4 pb-4 pt-3">
-            <div class="flex h-28 items-end gap-1">
-              <div :for={bucket <- @performance.throughput} class="flex min-w-0 flex-1 items-end">
-                <.link
-                  id={"throughput-bucket-#{bucket_key(bucket)}"}
-                  patch={
-                    runs_path(
-                      1,
-                      @status,
-                      @selected_step_type,
-                      bucket_time_window(bucket),
-                      @video_status
-                    )
-                  }
-                  class={[
-                    "relative flex h-24 w-full items-end overflow-hidden rounded-sm bg-stone-100 transition hover:bg-blue-50",
-                    selected_time_bucket?(@selected_time_window, bucket) &&
-                      "ring-2 ring-blue-400 ring-offset-1"
-                  ]}
-                  title={throughput_title(bucket)}
-                >
-                  <div
-                    class="w-full rounded-t-sm bg-blue-300/80"
-                    style={"height: #{throughput_bar_height(bucket.total, @throughput_peak)}%"}
-                  >
-                  </div>
-                  <div
-                    :if={bucket.failed > 0}
-                    class="absolute bottom-0 left-0 right-0 bg-red-400/75"
-                    style={"height: #{throughput_bar_height(bucket.failed, @throughput_peak)}%"}
-                  >
-                  </div>
-                </.link>
-              </div>
-            </div>
-            <div class="mt-2 flex justify-between text-[0.68rem] text-stone-300">
-              <span>{bucket_time_label(List.first(@performance.throughput))}</span>
-              <span>{bucket_time_label(List.last(@performance.throughput))}</span>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <div class="mt-4 overflow-hidden rounded-md ring-1 ring-stone-200/60 bg-white shadow-sm">
-        <div class="flex items-center justify-between border-b border-stone-200/60 px-4 py-3">
-          <div class="text-sm font-medium text-stone-600">{gettext("Slowest steps")}</div>
-          <div class="text-[0.68rem] uppercase tracking-wide text-stone-300">{@period_label}</div>
-        </div>
-        <div
-          :if={@visible_step_metrics != []}
-          class="grid grid-cols-[minmax(14rem,1.1fr)_5rem_repeat(4,minmax(7rem,0.8fr))] gap-4 border-b border-stone-200/60 bg-stone-50 px-4 py-2 text-[0.68rem] uppercase tracking-wide text-stone-400"
-        >
-          <div>{gettext("Step")}</div>
-          <div>{gettext("Count")}</div>
-          <div>{gettext("Avg deps")}</div>
-          <div>{gettext("P95 queue")}</div>
-          <div>{gettext("P95 exec")}</div>
-          <div>{gettext("P95 total")}</div>
-        </div>
-        <div
-          :for={metric <- @visible_step_metrics}
-          class={[
-            "grid grid-cols-[minmax(14rem,1.1fr)_5rem_repeat(4,minmax(7rem,0.8fr))] gap-4 border-b border-stone-200/40 px-4 py-3 text-xs text-stone-500 last:border-b-0",
-            @selected_step_type == metric.step_type && "bg-blue-50/70"
-          ]}
-        >
-          <div class="min-w-0 truncate font-mono">
-            <.link
-              :if={metric.step_type}
-              id={"inspect-step-#{step_type_dom_id(metric.step_type)}"}
-              patch={runs_path(1, @status, metric.step_type, @selected_time_window, @video_status)}
-              class={[
-                "hover:text-blue-500",
-                @selected_step_type == metric.step_type && "text-blue-600",
-                @selected_step_type != metric.step_type && "text-stone-600"
-              ]}
-            >
-              {metric.step_type}
-            </.link>
-            <span :if={!metric.step_type}>-</span>
-          </div>
-          <div>{format_count(metric.count)}</div>
-          <div>{format_duration(metric.avg_dependency_wait_ms)}</div>
-          <div>{format_duration(metric.p95_queue_wait_ms)}</div>
-          <div>{format_duration(metric.p95_execution_ms)}</div>
-          <div>{format_duration(metric.p95_ready_total_ms)}</div>
-        </div>
-        <div :if={@visible_step_metrics == []} class="px-4 py-6 text-sm text-stone-300">
-          {gettext("No completed step timings yet.")}
-        </div>
-      </div>
-
-      <div
-        id="encoding-performance"
-        class="mt-4 overflow-hidden rounded-md ring-1 ring-stone-200/60 bg-white shadow-sm"
-      >
-        <div class="flex items-center justify-between border-b border-stone-200/60 px-4 py-3">
-          <div class="text-sm font-medium text-stone-600">{gettext("Encoding performance")}</div>
-          <div class="text-[0.68rem] uppercase tracking-wide text-stone-300">{@period_label}</div>
-        </div>
-        <div
-          :if={@visible_ffmpeg_metrics != []}
-          class="grid grid-cols-[minmax(12rem,0.9fr)_minmax(16rem,1.4fr)_5rem_repeat(4,minmax(7rem,0.7fr))] gap-4 border-b border-stone-200/60 bg-stone-50 px-4 py-2 text-[0.68rem] uppercase tracking-wide text-stone-400"
-        >
-          <div>{gettext("Execution")}</div>
-          <div>{gettext("Workload")}</div>
-          <div>{gettext("Count")}</div>
-          <div>{gettext("Median speed")}</div>
-          <div>{gettext("Median FFmpeg")}</div>
-          <div>{gettext("Median step")}</div>
-          <div>{gettext("P95 step")}</div>
-        </div>
-        <div
-          :for={metric <- @visible_ffmpeg_metrics}
-          class="grid grid-cols-[minmax(12rem,0.9fr)_minmax(16rem,1.4fr)_5rem_repeat(4,minmax(7rem,0.7fr))] gap-4 border-b border-stone-200/40 px-4 py-3 text-xs text-stone-500 last:border-b-0"
-        >
-          <div class="min-w-0 text-stone-600">
-            <div>{encoding_executor_label(metric.executor)}</div>
-            <div class="mt-1 truncate text-[0.68rem] text-stone-400">
-              {metric.hardware_profile || gettext("Hardware not reported")}
-            </div>
-          </div>
-          <div class="min-w-0">
-            <div class="truncate font-mono text-stone-600">{metric.step_type}</div>
-            <div class="mt-1 truncate text-[0.68rem] text-stone-300">
-              {ffmpeg_workload_label(metric)}
-            </div>
-          </div>
-          <div>{format_count(metric.count)}</div>
-          <div>
-            {format_speed(metric.p50_speed_x)}
-            <div :if={metric.speed_samples != metric.count} class="mt-1 text-[0.68rem] text-stone-400">
-              {gettext("%{count} measured", count: metric.speed_samples)}
-            </div>
-          </div>
-          <div>{format_duration(metric.p50_ffmpeg_elapsed_ms)}</div>
-          <div>{format_duration(metric.p50_step_elapsed_ms)}</div>
-          <div>{format_duration(metric.p95_step_elapsed_ms)}</div>
-        </div>
-        <div :if={@visible_ffmpeg_metrics == []} class="px-4 py-6 text-sm text-stone-300">
-          {gettext("No completed FFmpeg performance samples yet.")}
-        </div>
-      </div>
-    </div>
-    """
-  end
-
-  attr(:label, :string, required: true)
-  attr(:value, :any, required: true)
-  attr(:detail, :string, default: nil)
-
-  defp performance_stat(assigns) do
-    ~H"""
-    <div class="px-4 py-3">
-      <div class="text-[0.68rem] uppercase tracking-wide text-stone-300">{@label}</div>
-      <div class="mt-2 text-xl font-medium text-stone-700">{@value}</div>
-      <div class="mt-1 truncate text-xs text-stone-300">{@detail || "-"}</div>
-    </div>
-    """
-  end
-
   attr(:embed_hash, :string, default: nil)
   attr(:action, :map, default: nil)
 
+  # An empty binding keeps the row's click handler out of native embed navigation.
   defp run_embed_action(%{embed_hash: embed_hash, action: %{method: :post, to: to}} = assigns)
        when is_binary(embed_hash) and embed_hash != "" and is_binary(to) do
     hidden = Map.get(assigns.action, :hidden, [])
@@ -1085,6 +1348,7 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
       <input :for={{name, value} <- @hidden} type="hidden" name={name} value={value} />
       <button
         type="submit"
+        phx-click=""
         title={@embed_hash}
         class="block max-w-full cursor-pointer truncate font-mono text-xs text-blue-500 hover:text-blue-600"
       >
@@ -1099,8 +1363,9 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
     ~H"""
     <.link
       navigate={@action.to}
+      phx-click=""
       title={@embed_hash}
-      class="block cursor-pointer truncate font-mono text-xs text-blue-500 hover:text-blue-600"
+      class="block w-fit max-w-full cursor-pointer truncate font-mono text-xs text-blue-500 hover:text-blue-600"
     >
       {@embed_hash}
     </.link>
@@ -1133,6 +1398,7 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
   defp maybe_subscribe_flow_events(%{assigns: %{operations_enabled: true}} = socket) do
     if connected?(socket) do
       :ok = FlowEvents.subscribe()
+      Process.send_after(self(), :refresh_dashboard, :timer.minutes(1))
     end
 
     socket
@@ -1143,6 +1409,7 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
   defp load_operations(socket, page) do
     operations =
       Diagnostics.global_diagnostics(
+        include_performance: false,
         page: page,
         limit: @per_page,
         status: socket.assigns.status,
@@ -1153,6 +1420,7 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
 
     socket
     |> assign(:operations, operations)
+    |> assign(:pending_new_runs, false)
     |> assign(:page, operations.page)
     |> assign(:total_pages, operations.total_pages)
   end
@@ -1182,9 +1450,61 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
 
       assign(socket, :operations, operations)
     else
-      socket
+      maybe_show_new_run(socket, flow_run_id, payload)
     end
   end
+
+  # Only an actual start can add a row. Progress and late events for older
+  # pages must not shift history, and a focused run must stay in view.
+  defp maybe_show_new_run(
+         %{assigns: %{page: 1, status: status, selected_run_id: selected}} = socket,
+         _id,
+         %{"status" => "running"}
+       )
+       when not is_nil(selected) and status in ["all", "running"],
+       do: assign(socket, :pending_new_runs, true)
+
+  defp maybe_show_new_run(
+         %{
+           assigns:
+             %{
+               operations_enabled: true,
+               page: 1,
+               status: status,
+               step_type: nil,
+               time_window: nil,
+               selected_run_id: nil
+             } = assigns
+         } = socket,
+         id,
+         %{"status" => "running"}
+       )
+       when status in ["all", "running"] do
+    operations = assigns.operations
+
+    with %{inserted_at: started} = run <-
+           Diagnostics.run_diagnostics(id, status: "running", video_status: assigns.video_status),
+         :gt <- DateTime.compare(started, operations.generated_at) do
+      total = operations.total_entries + 1
+      pages = ceil(total / @per_page)
+      counts = operations.status_counts
+      counts = %{counts | total: counts.total + 1, running: counts.running + 1}
+
+      updated = %{
+        operations
+        | attention_runs: Enum.take([run | operations.attention_runs], @per_page),
+          total_entries: total,
+          total_pages: pages,
+          status_counts: adjust_activity(counts, run, 1)
+      }
+
+      assign(socket, operations: updated, total_pages: pages)
+    else
+      _ -> socket
+    end
+  end
+
+  defp maybe_show_new_run(socket, _, _), do: socket
 
   defp replace_attention_run(operations, current_run, updated_run) do
     attention_runs =
@@ -1194,6 +1514,9 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
 
     operations
     |> Map.put(:attention_runs, attention_runs)
+    |> Map.update!(:status_counts, fn counts ->
+      counts |> adjust_activity(current_run, -1) |> adjust_activity(updated_run, 1)
+    end)
     |> adjust_status_counts(current_run.status, updated_run.status)
   end
 
@@ -1203,8 +1526,17 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
     operations
     |> Map.put(:attention_runs, attention_runs)
     |> Map.update(:total_entries, 0, &max(&1 - 1, 0))
+    |> Map.update!(:status_counts, &adjust_activity(&1, current_run, -1))
     |> adjust_status_counts(current_run.status, updated_status)
   end
+
+  defp adjust_activity(counts, %{status: "running"} = run, delta) do
+    keys = if run.active_steps == [], do: [:awaiting_work, :waiting], else: [:executing]
+    keys = if run.published?, do: [:published_background | keys], else: keys
+    Enum.reduce(keys, counts, fn key, acc -> Map.update!(acc, key, &max(&1 + delta, 0)) end)
+  end
+
+  defp adjust_activity(counts, _, _), do: counts
 
   defp adjust_status_counts(operations, status, status), do: operations
 
@@ -1261,8 +1593,14 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
   defp maybe_put(params, key, value, true), do: Map.put(params, key, value)
   defp maybe_put(params, _key, _value, false), do: params
 
-  defp parse_video_status(status) when status in ["all", "existing", "deleted"], do: status
-  defp parse_video_status(_status), do: "existing"
+  defp video_filter(status, _) when status in ["blocked", "stalled"], do: "existing"
+  defp video_filter(_, videos) when videos in ["all", "existing", "deleted"], do: videos
+  defp video_filter(_, _), do: "existing"
+
+  defp empty_history("blocked"), do: gettext("No blocked videos in this selection.")
+  defp empty_history("stalled"), do: gettext("No stalled runs in this selection.")
+  defp empty_history("warnings"), do: gettext("No optional failures in this selection.")
+  defp empty_history(_), do: gettext("No runs match your current filter.")
 
   defp parse_status(status) when status in @statuses, do: status
   defp parse_status(_status), do: "all"
@@ -1302,66 +1640,62 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
 
   defp parse_page(_page), do: 1
 
-  defp toggle_expanded_run(expanded_run_ids, run_id) do
-    expanded_run_ids = expanded_run_ids || MapSet.new()
-
-    if MapSet.member?(expanded_run_ids, run_id) do
-      MapSet.delete(expanded_run_ids, run_id)
-    else
-      MapSet.put(expanded_run_ids, run_id)
-    end
-  end
-
-  defp expanded_run?(expanded_run_ids, run_id) do
-    MapSet.member?(expanded_run_ids || MapSet.new(), run_id)
-  end
-
   defp reason_label(:later_succeeded), do: gettext("Later succeeded")
   defp reason_label(:source_unusable), do: gettext("Source unusable")
   defp reason_label(:failed), do: gettext("failed")
-  defp reason_label(:failed_step), do: gettext("failed step")
+  defp reason_label(:warnings), do: gettext("Warnings")
   defp reason_label(:stale_step), do: gettext("stale step")
   defp reason_label(:stale_run), do: gettext("stale run")
-  defp reason_label(:executing), do: gettext("executing")
-  defp reason_label(:waiting), do: gettext("awaiting work")
+  defp reason_label(:executing), do: gettext("running")
+  defp reason_label(:waiting), do: gettext("waiting")
   defp reason_label(:cancelled), do: gettext("cancelled")
   defp reason_label(:succeeded), do: gettext("succeeded")
   defp reason_label(_reason), do: gettext("attention")
 
-  defp reason_class(reason) when reason in [:failed, :failed_step], do: "text-red-500"
+  defp reason_class(:failed), do: "text-red-500"
+  defp reason_class(:warnings), do: "text-amber-700"
   defp reason_class(reason) when reason in [:stale_step, :stale_run], do: "text-amber-500"
-  defp reason_class(:executing), do: "text-blue-500"
-  defp reason_class(:waiting), do: "text-amber-500"
-  defp reason_class(:succeeded), do: "text-emerald-500"
+  defp reason_class(:executing), do: "text-blue-700"
+  defp reason_class(:waiting), do: "text-amber-700"
+  defp reason_class(:succeeded), do: "text-stone-600"
   defp reason_class(_reason), do: "text-stone-400"
 
-  defp step_status_class(status) when status in ["failed"], do: "text-red-500"
+  defp display_status(%{reason: :warnings}, %{step_status: "failed"}), do: :warning
+  defp display_status(_run, step), do: step.step_status
+
+  defp interval_class(:warning), do: "bg-amber-400"
+  defp interval_class("failed"), do: "bg-red-400"
+  defp interval_class(_), do: "bg-blue-400/80"
+
+  defp step_status_class(:warning), do: "text-amber-700"
+  defp step_status_class("failed"), do: "text-red-500"
   defp step_status_class(status) when status in ["scheduled", "executing"], do: "text-blue-500"
   defp step_status_class("queued"), do: "text-amber-500"
-  defp step_status_class("succeeded"), do: "text-emerald-500"
+  defp step_status_class("succeeded"), do: "text-stone-500"
   defp step_status_class(_status), do: "text-stone-400"
 
   defp short_id(id) when is_binary(id), do: String.slice(id, 0, 8)
   defp short_id(_id), do: "-"
 
-  defp step_progress_class("succeeded"), do: "bg-emerald-500"
+  defp step_progress_class("succeeded"), do: "bg-emerald-400"
   defp step_progress_class("executing"), do: "bg-blue-500"
   defp step_progress_class("scheduled"), do: "bg-blue-300"
+  defp step_progress_class(:warning), do: "bg-amber-400"
   defp step_progress_class("failed"), do: "bg-red-500"
   defp step_progress_class("cancelled"), do: "bg-amber-300"
-  defp step_progress_class("skipped"), do: "bg-stone-100"
+  defp step_progress_class("skipped"), do: "bg-stone-200"
   defp step_progress_class(_status), do: "bg-stone-200"
 
   defp step_count(steps, statuses), do: Enum.count(steps, &(&1.step_status in statuses))
 
   defp step_status_summary(run) do
-    waiting = step_count(run.steps, ["queued", "scheduled"])
+    waiting =
+      if run.active_steps == [], do: step_count(run.steps, ["queued", "scheduled"]), else: 0
 
     [
       {step_count(run.steps, ["executing"]),
        fn count -> gettext("%{count} running", count: count) end, "text-blue-500"},
-      {step_count(run.steps, ["failed"]),
-       fn count -> gettext("%{count} failed", count: count) end, "font-medium text-red-500"},
+      failure_summary(run),
       {waiting,
        fn count ->
          if run.status in ["queued", "running"],
@@ -1375,6 +1709,17 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
     ]
     |> Enum.filter(fn {count, _label, _class} -> count > 0 end)
     |> Enum.map(fn {count, label, class} -> %{label: label.(count), class: class} end)
+  end
+
+  defp failure_summary(%{reason: :warnings} = run) do
+    {step_count(run.steps, ["failed"]),
+     fn count -> ngettext("1 optional failure", "%{count} optional failures", count) end,
+     "text-amber-700"}
+  end
+
+  defp failure_summary(run) do
+    {step_count(run.steps, ["failed"]), fn count -> gettext("%{count} failed", count: count) end,
+     "font-medium text-red-500"}
   end
 
   attr(:id, :string, required: true)
@@ -1434,61 +1779,6 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
     ])
   end
 
-  defp normalize_performance(nil) do
-    %{
-      since_hours: 24,
-      runs: %{
-        total: 0,
-        queued: 0,
-        running: 0,
-        succeeded: 0,
-        failed: 0,
-        cancelled: 0,
-        completed: 0,
-        avg_duration_ms: nil,
-        p95_duration_ms: nil
-      },
-      throughput: [],
-      step_metrics: [],
-      ffmpeg_metrics: []
-    }
-  end
-
-  defp normalize_performance(performance) when is_map(performance) do
-    performance
-    |> Map.put_new(:runs, normalize_performance(nil).runs)
-    |> Map.put_new(:throughput, [])
-    |> Map.put_new(:step_metrics, [])
-    |> Map.put_new(:ffmpeg_metrics, [])
-    |> Map.put_new(:since_hours, 24)
-  end
-
-  defp period_label(%{since_hours: since_hours}), do: "#{gettext("Last")} #{since_hours}h"
-
-  defp top_metric(metrics, key) when is_list(metrics) do
-    metrics
-    |> Enum.filter(&(is_integer(Map.get(&1, key)) and Map.get(&1, key) > 0))
-    |> Enum.max_by(&Map.get(&1, key), fn -> nil end)
-  end
-
-  defp top_metric(_metrics, _key), do: nil
-
-  defp metric_duration(nil, _key), do: "-"
-  defp metric_duration(metric, key), do: format_duration(Map.get(metric, key))
-
-  defp metric_step_type(nil), do: "-"
-  defp metric_step_type(%{step_type: step_type}) when is_binary(step_type), do: step_type
-  defp metric_step_type(_metric), do: "-"
-
-  defp step_type_dom_id(step_type) when is_binary(step_type) do
-    step_type
-    |> String.downcase()
-    |> String.replace(~r/[^a-z0-9]+/, "-")
-    |> String.trim("-")
-  end
-
-  defp step_type_dom_id(_step_type), do: "unknown"
-
   defp time_window_from({%DateTime{} = from, %DateTime{}}) do
     from |> DateTime.to_unix() |> Integer.to_string()
   end
@@ -1502,62 +1792,10 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
   defp time_window_to(_time_window), do: nil
 
   defp time_window_label({%DateTime{} = from, %DateTime{} = to}) do
-    "#{Calendar.strftime(from, "%m/%d %H:%M")}-#{Calendar.strftime(to, "%H:%M UTC")}"
+    "#{Calendar.strftime(from, "%d %b %H:%M")}–#{Calendar.strftime(to, "%H:%M UTC")}"
   end
 
   defp time_window_label(_time_window), do: "-"
-
-  defp throughput_peak(buckets) when is_list(buckets) do
-    buckets
-    |> Enum.map(&Map.get(&1, :total, 0))
-    |> Enum.max(fn -> 0 end)
-    |> max(1)
-  end
-
-  defp throughput_peak(_buckets), do: 1
-
-  defp throughput_bar_height(0, _peak), do: 0
-
-  defp throughput_bar_height(value, peak)
-       when is_integer(value) and is_integer(peak) and peak > 0 do
-    value
-    |> Kernel./(peak)
-    |> Kernel.*(100)
-    |> round()
-    |> max(6)
-  end
-
-  defp throughput_bar_height(_value, _peak), do: 0
-
-  defp bucket_time_window(%{bucket: %DateTime{} = bucket}) do
-    {bucket, DateTime.add(bucket, 60 * 60, :second)}
-  end
-
-  defp bucket_time_window(_bucket), do: nil
-
-  defp selected_time_bucket?({%DateTime{} = from, %DateTime{}}, %{bucket: %DateTime{} = bucket}) do
-    DateTime.to_unix(from) == DateTime.to_unix(bucket)
-  end
-
-  defp selected_time_bucket?(_time_window, _bucket), do: false
-
-  defp bucket_key(%{bucket: bucket}), do: bucket_key(bucket)
-  defp bucket_key(%DateTime{} = bucket), do: DateTime.to_unix(bucket)
-  defp bucket_key(_bucket), do: "unknown"
-
-  defp throughput_title(%{bucket: %DateTime{} = bucket, total: total, failed: failed}) do
-    "#{bucket_time_label(bucket)} - #{format_count(total)} #{gettext("runs")} / #{format_count(failed)} #{gettext("failed")}"
-  end
-
-  defp throughput_title(_bucket), do: "-"
-
-  defp bucket_time_label(%{bucket: bucket}), do: bucket_time_label(bucket)
-
-  defp bucket_time_label(%DateTime{} = bucket) do
-    Calendar.strftime(bucket, "%H:%M")
-  end
-
-  defp bucket_time_label(_bucket), do: "-"
 
   defp format_count(value) when is_integer(value), do: Integer.to_string(value)
   defp format_count(_value), do: "0"
@@ -1592,24 +1830,31 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
   defp duration_percent(_ms, _total), do: 0.0
 
   attr(:run, :map, required: true)
+  attr(:details, :boolean, default: false)
 
   defp run_timing(assigns) do
     assigns = assign(assigns, :timing, RunTiming.breakdown(assigns.run))
 
     ~H"""
-    <.timing_bar
-      :if={@timing}
-      timing={@timing}
-      id={"run-timing-#{@run.id}"}
-      dependency_label={gettext("Dependencies / orchestration")}
-    />
-    <div class="font-medium tabular-nums text-stone-600">{timing_total(@run)}</div>
-    <.timing_legend
-      :if={@timing}
-      timing={@timing}
-      id={"run-timing-legend-#{@run.id}"}
-      dependency_label={gettext("Dependencies / orchestration")}
-    />
+    <div class="mt-1 min-w-0">
+      <.timing_bar
+        :if={@timing}
+        timing={@timing}
+        id={if @details, do: "panel-timing-#{@run.id}", else: "run-timing-#{@run.id}"}
+        dependency_label={gettext("Dependencies / orchestration")}
+      />
+      <div class="flex flex-wrap items-baseline justify-between gap-x-3">
+        <span :if={!@details} class="tabular-nums text-stone-600" title={timing_total(@run)}>
+          {format_duration(@run.run_duration_ms)}
+        </span>
+        <.timing_legend
+          :if={@details && @timing}
+          timing={@timing}
+          id={"run-timing-legend-#{@run.id}"}
+          dependency_label={gettext("Dependencies / orchestration")}
+        />
+      </div>
+    </div>
     """
   end
 
@@ -1629,7 +1874,7 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
       id={@id}
       role="img"
       aria-label={timing_breakdown(@timing)}
-      class="mb-2 flex h-2 overflow-hidden rounded-sm bg-stone-100"
+      class="mb-2 flex h-1.5 overflow-hidden rounded-sm bg-stone-100"
     >
       <span
         :for={segment <- @segments}
@@ -1654,7 +1899,7 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
     assigns = assign(assigns, :phases, timing_phases(assigns.timing, assigns.dependency_label))
 
     ~H"""
-    <div id={@id} class="mt-1 flex flex-wrap gap-x-2 gap-y-1 text-[0.68rem] text-stone-400">
+    <div id={@id} class="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-[0.68rem] text-stone-500">
       <span
         :for={phase <- @phases}
         :if={is_integer(phase.ms)}
@@ -1693,7 +1938,7 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
         kind: :execution,
         label: gettext("Execution"),
         ms: timing.step_execution_ms,
-        class: "bg-blue-400"
+        class: "bg-blue-400/80"
       }
     ]
   end
@@ -1743,32 +1988,53 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
 
   defp execution_label(_metadata), do: "-"
 
-  defp encoding_booster_badge(assigns) do
-    usage =
-      case assigns do
-        %{steps: steps} ->
-          encoding_booster_usage(steps)
+  # Keep fallback context on the label of the worker that took over.
+  defp booster_sources(steps, execution) do
+    cpu = cpu_source(encoding_booster_usage(steps), execution)
+    gpu = %{icon: "hero-bolt", label: gettext("GPU booster")}
 
-        %{step_type: step_type, execution_metadata: metadata} ->
-          encoding_booster_step_usage(step_type, metadata)
+    case gpu_encoding_booster_usage(steps) do
+      :used ->
+        [gpu, cpu]
 
-        _assigns ->
-          nil
-      end
+      :attempted ->
+        [Map.put(gpu, :detail, gettext("Attempted")), cpu]
 
-    assigns = assign(assigns, :usage, usage)
+      {:fallback, reason} ->
+        detail = gettext("GPU %{reason}", reason: String.replace(reason, "_", " "))
+        title = gettext("GPU Booster → CPU Booster (%{reason})", reason: reason)
+        [fallback_source(cpu || gpu, detail, title)]
 
-    ~H"""
-    <span
-      :if={@usage}
-      class={[
-        "mt-1 inline-flex w-fit items-center rounded-full px-2 py-0.5 text-[0.68rem] font-medium",
-        encoding_booster_usage_class(@usage)
-      ]}
-    >
-      {encoding_booster_usage_label(@usage)}
-    </span>
-    """
+      nil ->
+        [cpu]
+    end
+    |> Enum.reject(&is_nil/1)
+  end
+
+  defp cpu_source(:used, _), do: %{icon: "hero-server", label: gettext("CPU booster")}
+
+  defp cpu_source({:fallback, reason}, _) do
+    %{
+      icon: "hero-fire",
+      label: "FLAME",
+      detail: gettext("CPU %{reason}", reason: String.replace(reason, "_", " ")),
+      title: gettext("Booster → FLAME (%{reason})", reason: reason)
+    }
+  end
+
+  defp cpu_source(_, %{label: label}) when is_binary(label), do: nil
+
+  defp cpu_source(:attempted, _),
+    do: %{icon: "hero-server", label: gettext("CPU booster"), detail: gettext("Attempted")}
+
+  defp cpu_source(:flame, _), do: %{icon: "hero-fire", label: "FLAME"}
+  defp cpu_source(nil, _), do: nil
+
+  defp fallback_source(source, detail, title) do
+    Map.merge(source, %{
+      detail: Enum.join(Enum.reject([detail, source[:detail]], &is_nil/1), " · "),
+      title: Enum.join(Enum.reject([title, source[:title]], &is_nil/1), " · ")
+    })
   end
 
   defp encoding_booster_usage(steps) when is_list(steps) do
@@ -1780,7 +2046,7 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
     Enum.find(usages, &(&1 == :used)) ||
       Enum.find(usages, &match?({:fallback, _reason}, &1)) ||
       Enum.find(usages, &(&1 == :attempted)) ||
-      Enum.find(usages, &(&1 == :not_used))
+      Enum.find(usages, &(&1 == :flame))
   end
 
   defp encoding_booster_usage(_steps), do: nil
@@ -1797,11 +2063,8 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
       Map.get(metadata, "encoding_booster_attempted") == true ->
         :attempted
 
-      Map.get(metadata, "encoding_booster_used") == false ->
-        :not_used
-
       Map.get(metadata, "executor") == "flame" ->
-        :not_used
+        :flame
 
       true ->
         nil
@@ -1813,48 +2076,6 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
   end
 
   defp encoding_booster_step_usage(_step_type, _metadata), do: nil
-
-  defp encoding_booster_usage_label(:used), do: gettext("Booster used")
-
-  defp encoding_booster_usage_label({:fallback, reason}) do
-    gettext("Booster → FLAME (%{reason})", reason: reason)
-  end
-
-  defp encoding_booster_usage_label(:attempted), do: gettext("Booster attempted")
-  defp encoding_booster_usage_label(:not_used), do: gettext("Booster not used")
-
-  defp encoding_booster_usage_class(:used), do: "bg-emerald-50 text-emerald-600"
-  defp encoding_booster_usage_class({:fallback, _reason}), do: "bg-amber-50 text-amber-600"
-  defp encoding_booster_usage_class(:attempted), do: "bg-blue-50 text-blue-600"
-  defp encoding_booster_usage_class(:not_used), do: "bg-stone-100 text-stone-500"
-
-  defp gpu_encoding_booster_badge(assigns) do
-    usage =
-      case assigns do
-        %{steps: steps} ->
-          gpu_encoding_booster_usage(steps)
-
-        %{step_type: step_type, execution_metadata: metadata} ->
-          gpu_encoding_booster_step_usage(step_type, metadata)
-
-        _assigns ->
-          nil
-      end
-
-    assigns = assign(assigns, :usage, usage)
-
-    ~H"""
-    <span
-      :if={@usage}
-      class={[
-        "mt-1 inline-flex w-fit items-center rounded-full px-2 py-0.5 text-[0.68rem] font-medium",
-        gpu_encoding_booster_usage_class(@usage)
-      ]}
-    >
-      {gpu_encoding_booster_usage_label(@usage)}
-    </span>
-    """
-  end
 
   defp gpu_encoding_booster_usage(steps) when is_list(steps) do
     usages =
@@ -1888,21 +2109,6 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
   end
 
   defp gpu_encoding_booster_step_usage(_step_type, _metadata), do: nil
-
-  defp gpu_encoding_booster_usage_label(:used), do: gettext("GPU Booster used")
-
-  defp gpu_encoding_booster_usage_label({:fallback, reason}) do
-    gettext("GPU Booster → CPU Booster (%{reason})", reason: reason)
-  end
-
-  defp gpu_encoding_booster_usage_label(:attempted), do: gettext("GPU Booster attempted")
-
-  defp gpu_encoding_booster_usage_class(:used), do: "bg-violet-50 text-violet-600"
-
-  defp gpu_encoding_booster_usage_class({:fallback, _reason}),
-    do: "bg-fuchsia-50 text-fuchsia-600"
-
-  defp gpu_encoding_booster_usage_class(:attempted), do: "bg-indigo-50 text-indigo-600"
 
   defp execution_detail(metadata) when is_map(metadata) do
     runtime = execution_runtime(metadata)
@@ -1983,7 +2189,9 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
 
   defp execution_progress_percent(_metadata, _status), do: nil
 
-  defp execution_progress_label(%{"progress" => %{} = progress} = metadata) do
+  defp execution_progress_label(metadata, mode \\ :full)
+
+  defp execution_progress_label(%{"progress" => %{} = progress} = metadata, mode) do
     case execution_progress_percent(metadata, "executing") do
       nil ->
         nil
@@ -1992,11 +2200,17 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
         prefix = if Map.get(progress, "source") == "encoding_booster", do: "~", else: ""
         suffix = if prefix == "~", do: gettext(" (estimated)"), else: ""
 
-        "#{prefix}#{percent}% #{execution_progress_stage(Map.get(progress, "stage"))}#{suffix}"
+        case mode do
+          :compact ->
+            "#{prefix}#{percent}%"
+
+          :full ->
+            "#{prefix}#{percent}% #{execution_progress_stage(Map.get(progress, "stage"))}#{suffix}"
+        end
     end
   end
 
-  defp execution_progress_label(_metadata), do: nil
+  defp execution_progress_label(_metadata, _mode), do: nil
 
   defp execution_progress_stage("transcode"), do: gettext("encoding")
   defp execution_progress_stage("package_hls"), do: gettext("packaging")
@@ -2020,45 +2234,6 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
 
   defp performance_elapsed_part(_progress), do: nil
 
-  defp encoding_executor_label("encoding_booster"), do: gettext("CPU booster")
-  defp encoding_executor_label("gpu_encoding_booster"), do: gettext("GPU booster")
-  defp encoding_executor_label("flame"), do: "FLAME"
-  defp encoding_executor_label("inline"), do: gettext("App worker")
-  defp encoding_executor_label(_executor), do: gettext("Unknown executor")
-
-  defp ffmpeg_workload_label(metric) do
-    [
-      present_metric_part(metric.codec),
-      ffmpeg_output_profile(metric),
-      preset_label(metric.preset)
-    ]
-    |> Enum.reject(&is_nil/1)
-    |> Enum.join(" / ")
-  end
-
-  defp ffmpeg_output_profile(%{variants: variants})
-       when is_binary(variants) and variants != "-" do
-    case Jason.decode(variants) do
-      {:ok, values} when is_list(values) -> Enum.join(values, ", ")
-      _other -> variants
-    end
-  end
-
-  defp ffmpeg_output_profile(%{size: size}), do: present_metric_part(size)
-
-  defp preset_label(preset) when is_binary(preset) and preset not in ["", "-", "nil"],
-    do: "preset #{preset}"
-
-  defp preset_label(_preset), do: nil
-
-  defp present_metric_part(value) when is_binary(value) and value not in ["", "-", "nil"],
-    do: value
-
-  defp present_metric_part(_value), do: nil
-
-  defp format_speed(value) when is_number(value), do: "#{Float.round(value * 1.0, 2)}×"
-  defp format_speed(_value), do: "-"
-
   defp format_fps(value) when is_number(value) do
     value = Float.round(value * 1.0, 1)
 
@@ -2067,31 +2242,6 @@ defmodule MaveCoreWeb.Dashboard.Flow.Runs do
 
   defp duration_part(_label, nil), do: nil
   defp duration_part(label, ms) when is_integer(ms), do: "#{label} #{format_duration(ms)}"
-
-  defp format_duration(ms) when is_integer(ms) and ms < 1000, do: "#{ms}ms"
-  defp format_duration(ms) when is_integer(ms), do: compact_duration(ms)
-  defp format_duration(_ms), do: "-"
-
-  defp compact_duration(ms) do
-    total_seconds = div(ms, 1000)
-    days = div(total_seconds, 86_400)
-    hours = total_seconds |> rem(86_400) |> div(3_600)
-    minutes = total_seconds |> rem(3_600) |> div(60)
-    seconds = rem(total_seconds, 60)
-
-    cond do
-      days > 0 -> join_duration([{days, "d"}, {hours, "h"}])
-      hours > 0 -> join_duration([{hours, "h"}, {minutes, "m"}])
-      minutes > 0 -> join_duration([{minutes, "m"}, {seconds, "s"}])
-      true -> "#{seconds}s"
-    end
-  end
-
-  defp join_duration(parts) do
-    parts
-    |> Enum.reject(fn {value, _unit} -> value == 0 end)
-    |> Enum.map_join(" ", fn {value, unit} -> "#{value}#{unit}" end)
-  end
 
   defp relative_time(%DateTime{} = datetime) do
     seconds = DateTime.diff(DateTime.utc_now(), datetime, :second)
