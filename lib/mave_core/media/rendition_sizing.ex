@@ -117,10 +117,15 @@ defmodule MaveCore.Media.RenditionSizing do
   defp do_filter_sizes([], _source_metadata, _require_source_resolution?), do: []
 
   def scaled_resolution(size, source_metadata) do
+    with {:ok, {width, height}} <- scaled_dimensions(size, source_metadata) do
+      {:ok, "#{width}x#{height}"}
+    end
+  end
+
+  def scaled_dimensions(size, source_metadata) do
     with {:ok, target_long_edge} <- capped_target_long_edge(size, source_metadata),
          {:ok, {source_width, source_height}} <- source_dimensions(source_metadata) do
-      {width, height} = scale_dimensions(source_width, source_height, target_long_edge)
-      {:ok, "#{width}x#{height}"}
+      {:ok, scale_dimensions(source_width, source_height, target_long_edge)}
     end
   end
 

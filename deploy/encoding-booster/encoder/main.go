@@ -3189,8 +3189,7 @@ func encodeHandler(timeout time.Duration, instanceID string, backend string, bea
 			return
 		}
 		if requiresFaststartVideoOutput(request) {
-			uploadFaststartVideo(encodeContext, writer, ffmpegArgs(request, backend), *request.OutputUpload,
-				ffmpegSourceRedactions(request.InputURL, request.InputBasicAuth))
+			uploadFaststartVideo(encodeContext, writer, request, backend)
 			return
 		}
 		command := mediaCommand(encodeContext, ffmpegExecutable, ffmpegArgs(request, backend)...)

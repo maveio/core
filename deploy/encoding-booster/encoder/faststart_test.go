@@ -129,6 +129,31 @@ func assertFaststartMP4(t *testing.T, data []byte) {
 	}
 }
 
+func TestFaststartCapacity(t *testing.T) {
+	for _, tc := range []struct {
+		codec                 string
+		width, seconds, parts int
+		wantMiB               int64
+	}{
+		{"av1", 1920, 60, 55, 880},
+		{"av1", 1920, 60, 9, 144},
+		{"av1", 1920, 30, 100, 768},
+		{"av1", 1920, 10, 100, 512},
+		{"av1", 640, 60, 100, 512},
+		{"av1", 3840, 60, 1000, 6144},
+		{"hevc", 1920, 60, 55, 512},
+		{"h264", 1920, 10, 100, 512},
+	} {
+		req := encodeRequest{
+			Operation: "video", Codec: tc.codec, VideoCRF: 26, Width: tc.width, MaxDurationSeconds: tc.seconds,
+			OutputUpload: &multipartUpload{PartSizeBytes: 16 << 20, PartURLs: make([]string, tc.parts)},
+		}
+		if got := faststartCapacity(req); got != tc.wantMiB<<20 {
+			t.Errorf("%s width %d, %ds, %d parts: got %d bytes, want %d MiB", tc.codec, tc.width, tc.seconds, tc.parts, got, tc.wantMiB)
+		}
+	}
+}
+
 func TestDirectVideoUploadsPublishFaststartMP4(t *testing.T) {
 	ffmpeg, err := exec.LookPath("ffmpeg")
 	if err != nil {
@@ -177,7 +202,8 @@ func TestDirectVideoUploadsPublishFaststartMP4(t *testing.T) {
 			response := httptest.NewRecorder()
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			uploadFaststartVideo(ctx, response, ffmpegArgs(request, "cpu"), upload, nil)
+			request.OutputUpload = &upload
+			uploadFaststartVideo(ctx, response, request, "cpu")
 			if !completed.Load() || !strings.Contains(response.Body.String(), `"status":"completed"`) {
 				t.Fatalf("upload did not complete: %s", response.Body.String())
 			}
@@ -247,7 +273,8 @@ func TestFaststartUploadFailureRemovesScratchAndAborts(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), timeout)
 			defer cancel()
 			response := httptest.NewRecorder()
-			uploadFaststartVideo(ctx, response, []string{"-movflags", "frag_keyframe", "pipe:1"}, upload, nil)
+			request := encodeRequest{Operation: "video", Codec: "h264", Width: 320, MaxDurationSeconds: 60, OutputUpload: &upload}
+			uploadFaststartVideo(ctx, response, request, "cpu")
 			if completed.Load() || !aborted.Load() || !strings.Contains(response.Body.String(), `"status":"failed"`) {
 				t.Fatalf("failed work must abort: %s", response.Body.String())
 			}
