@@ -1149,6 +1149,24 @@ defmodule MaveCore.EncodingBoosterTest do
     assert Path.dirname(List.last(args)) == Path.dirname(output_path)
   end
 
+  @tag :chunk_join
+  test "a join with source cuts rejects missing, extra and invalid durations", %{
+    output_path: path
+  } do
+    inputs = [path <> ".one", path <> ".two"]
+    Enum.each(inputs, &File.write!(&1, "test"))
+    on_exit(fn -> Enum.each(inputs, &File.rm/1) end)
+
+    for cuts <- [[1], [1, 2, 3], [0, 1], ["1", 1], [-1, 1]] do
+      assert {:error, :invalid_encoding_booster_concat_durations} =
+               Concat.join(inputs, path,
+                 input_durations_seconds: cuts,
+                 runner: fn _, _ -> flunk("invalid manifest") end
+               )
+    end
+  end
+
+  @tag :chunk_join
   test "losslessly joins bounded MP4 chunks into one playable rendition" do
     ffmpeg_bin = System.find_executable("ffmpeg")
     ffprobe_bin = System.find_executable("ffprobe")
@@ -1220,6 +1238,27 @@ defmodule MaveCore.EncodingBoosterTest do
 
       {duration, _rest} = duration |> String.trim() |> Float.parse()
       assert duration >= 1.9
+
+      timed = Path.join(tmp_dir, "timed.mp4")
+      assert {:ok, _} = Concat.join(chunk_paths, timed, input_durations_seconds: [1.0, 1.0])
+
+      {json, 0} =
+        System.cmd(
+          ffprobe_bin,
+          ~w(-v error -of json -count_packets -show_entries stream=codec_type,nb_read_packets,duration,start_time) ++
+            [timed]
+        )
+
+      assert %{
+               "streams" => [
+                 %{"codec_type" => "video", "nb_read_packets" => "48"} = video,
+                 %{"codec_type" => "audio"} = audio
+               ]
+             } = Jason.decode!(json)
+
+      assert_in_delta String.to_float(video["duration"]), 2.0, 0.001
+      assert_in_delta String.to_float(audio["duration"]), 2.0, 0.05
+      assert_in_delta String.to_float(video["start_time"]), 0.0, 0.001
     end
   end
 

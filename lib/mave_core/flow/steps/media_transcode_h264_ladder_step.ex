@@ -862,11 +862,28 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeH264LadderStep do
       size_bytes: Map.get(concat_meta, :size_bytes),
       dup_frames: sum_optional_timing(timings, :dup_frames),
       drop_frames: sum_optional_timing(timings, :drop_frames),
-      instance_ids: timings |> Enum.map(&Map.get(&1, :instance_id)) |> Enum.filter(&is_binary/1),
+      instance_ids: chunk_instance_ids(timings, concat_meta),
+      joined_locally: concat_meta[:joined_locally] == true,
       chunk_count: length(chunks)
     }
     |> Enum.reject(fn {_key, value} -> is_nil(value) end)
     |> Map.new()
+  end
+
+  # A resumed join may have verified the provenance of previously stored
+  # inputs. Never replace a known producer with a conflicting receipt.
+  defp chunk_instance_ids(timings, concat_meta) do
+    known = Enum.map(timings, &Map.get(&1, :instance_id))
+    ids = concat_meta[:input_instance_ids]
+
+    if is_list(ids) and length(ids) == length(known) and
+         Enum.all?(Enum.zip(known, ids), fn {prior, id} ->
+           is_binary(id) and id != "" and prior in [nil, id]
+         end) do
+      ids
+    else
+      Enum.filter(known, &is_binary/1)
+    end
   end
 
   defp sum_timing(timings, key) do
@@ -939,9 +956,15 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeH264LadderStep do
         total + max(Map.get(timing, :chunk_count, 1), 1)
       end)
 
-    if chunk_count > length(timings),
-      do: Map.put(metadata, "#{prefix}_chunks", chunk_count),
-      else: metadata
+    if chunk_count > length(timings) do
+      local? = Enum.all?(timings, fn {_, timing} -> timing[:joined_locally] == true end)
+
+      metadata
+      |> Map.put("#{prefix}_chunks", chunk_count)
+      |> Map.put("#{prefix}_concat", if(local?, do: "inline", else: "booster"))
+    else
+      metadata
+    end
   end
 
   defp finalize_transcoded_variants(
