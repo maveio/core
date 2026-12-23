@@ -33,11 +33,15 @@ streaming buffer, without buffering the complete video.
 Short preview clips with `max_duration_seconds` between 1 and 60, and no
 explicit time range, are finalized on private booster scratch with `+faststart`
 before upload. This puts the complete sample index before the media data for
-progressive MP4 playback, including Safari. Scratch output is limited to the
-smaller of the supplied multipart capacity and 512 MiB. Encoding emits
-heartbeats and removes scratch on success, failure, or cancellation. Provision
-that allowance per concurrent clip. This trades clip upload/encode overlap for
-a seekable MP4 without buffering full-length videos.
+progressive MP4 playback, including Safari. The multipart destination and
+the local scratch limit both constrain output. The scratch limit defaults to
+512 MiB. For constant-quality AV1 clips, Core reserves 96 MiB per minute at
+640×360, scaled by the actual output pixel count and capped duration, with
+the usual bitrate estimate as a minimum. The booster allows additional
+scratch for these clips using the requested long edge as both dimensions.
+The maximum is 6 GiB for a 3840×3840 clip lasting 60 seconds. Provision
+scratch per concurrent clip. Encoding emits heartbeats and removes scratch
+on success, failure, or cancellation.
 
 Full-length video requests and explicit time-range chunks keep streaming
 fragmented MP4 output to storage while encoding, with bounded memory. Video

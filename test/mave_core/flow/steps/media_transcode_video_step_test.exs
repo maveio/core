@@ -278,6 +278,32 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeVideoStepTest do
     end
   end
 
+  test "AV1 upload capacity follows the capped output dimensions and clip duration" do
+    for {size, width, height, duration, capacity_mib} <- [
+          {"sd", 1920, 1080, 60, 96},
+          {"hd", 1920, 1080, 30, 192},
+          {"hd", 1080, 1920, 120, 384},
+          {"fhd", 1920, 1080, 60, 864},
+          {"fhd", 1440, 810, 60, 486},
+          {"fhd", 1440, 1440, 60, 864},
+          {"fhd", 1920, 810, 60, 648},
+          {"fhd", nil, nil, 60, 1536},
+          {"uhd", 3840, 2160, nil, 3456}
+        ] do
+      probe = %{"duration" => duration, "width" => width, "height" => height}
+      capacity = clip_capacity("av1", size, probe)
+      assert capacity == capacity_mib * 1024 * 1024
+    end
+  end
+
+  test "short clips retain the existing minimum and HEVC keeps its bitrate estimate" do
+    probe = %{"duration" => 0.5, "width" => 1920, "height" => 1080}
+    assert clip_capacity("av1", "hd", probe) == 500_000 + 8 * 1024 * 1024
+
+    assert clip_capacity("hevc", "hd", %{probe | "duration" => 60}) ==
+             60_000_000 + 8 * 1024 * 1024
+  end
+
   test "streams HEVC and AV1 clips from the canonical source through the CPU booster" do
     context = %{
       run_input: %{
@@ -852,6 +878,42 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeVideoStepTest do
 
     assert keyframe_output["rendition"]["type"] == "clip_keyframes"
     assert hd(keyframe_output["renditions"])["type"] == "clip_keyframes"
+  end
+
+  defp clip_capacity(codec, size, probe) do
+    step = %{
+      "id" => "clip_#{codec}_#{size}",
+      "type" => "media.transcode_video",
+      "params" => %{
+        "codec" => codec,
+        "size" => size,
+        "keyframe_interval" => 250,
+        "strict" => true
+      }
+    }
+
+    input = %{
+      "space_hash" => "space",
+      "embed_hash" => "clip000001",
+      "source_bucket" => "mave-upload",
+      "source_key" => "space/source.mp4",
+      "source_url" => "https://storage.example/mave-upload/space/source.mp4",
+      "version" => 1
+    }
+
+    context = %{
+      run_input: input,
+      dependency_outputs: %{"inspect_media" => probe, "source" => input},
+      encoding_booster_dispatch: :direct,
+      progress_reporter: self()
+    }
+
+    assert {:ok, _output, [_artifact]} = MediaTranscodeVideoStep.run(step, context)
+    assert_receive {:video_booster_request, _, opts}
+    refute Keyword.has_key?(opts, :video_bitrate)
+    if codec == "av1", do: assert(opts[:video_crf] == 26)
+    key = "clip000001/v1/#{codec}_#{size}_clip.mp4"
+    FlowStorageAdapterStub.multipart_upload_opts("space-space", key, nil)[:max_bytes]
   end
 
   defp restore_env(key, nil), do: Application.delete_env(:mave_core, key)

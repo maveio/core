@@ -22,6 +22,9 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeVideoStep do
   # SD and scale the floor with output pixels so dense HD/FHD clips cannot
   # exhaust their presigned multipart destinations.
   @dense_keyframe_sd_capacity_bytes 128 * 1024 * 1024
+  # AV1 uses constant quality without a bitrate ceiling. Allow roughly one
+  # bit per pixel at 640x360 and 60 fps, scaled to the requested clip.
+  @av1_sd_bytes_per_minute 96 * 1024 * 1024
   @sd_long_edge 640
   @source_copy_long_edges %{
     "source" => :infinity,
@@ -533,8 +536,7 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeVideoStep do
     )
   end
 
-  defp estimated_booster_output_bytes(context, video_bitrate) do
-    duration_ms = booster_duration_ms(context) || 3_600_000
+  defp estimated_booster_output_bytes(context, video_bitrate, duration_ms) do
     video_bits_per_second = bitrate_bits_per_second(video_bitrate)
 
     audio_bits_per_second =
@@ -548,13 +550,15 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeVideoStep do
   end
 
   defp booster_output_capacity_bytes(context, video_bitrate) do
+    duration_ms = booster_duration_ms(context)
+
     max(
-      estimated_booster_output_bytes(context, video_bitrate),
-      dense_keyframe_output_capacity_bytes(context)
+      estimated_booster_output_bytes(context, video_bitrate, duration_ms || 3_600_000),
+      crf_output_capacity_bytes(context, duration_ms)
     )
   end
 
-  defp dense_keyframe_output_capacity_bytes(%{codec: "h264", keyframe_interval: 2} = context) do
+  defp crf_output_capacity_bytes(%{codec: "h264", keyframe_interval: 2} = context, _) do
     long_edge = encoding_target_long_edge(context) || @sd_long_edge
 
     div(
@@ -563,7 +567,24 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeVideoStep do
     )
   end
 
-  defp dense_keyframe_output_capacity_bytes(_context), do: 0
+  defp crf_output_capacity_bytes(%{codec: "av1"} = context, duration_ms) do
+    source = inspected_source_metadata(context.dependency_outputs)
+
+    pixels =
+      case RenditionSizing.scaled_dimensions(context.size, source) do
+        {:ok, {width, height}} ->
+          width * height
+
+        _ ->
+          # Without an aspect ratio the largest possible output is square.
+          edge = encoding_target_long_edge(context) || @sd_long_edge
+          edge * edge
+      end
+
+    div(@av1_sd_bytes_per_minute * pixels * (duration_ms || 60_000), 640 * 360 * 60_000)
+  end
+
+  defp crf_output_capacity_bytes(_context, _duration_ms), do: 0
 
   defp bitrate_bits_per_second(value) when is_binary(value) do
     case Regex.run(~r/\A([1-9][0-9]*)([kKmM])\z/, value, capture: :all_but_first) do

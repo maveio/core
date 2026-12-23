@@ -11,10 +11,26 @@ import (
 	"time"
 )
 
+func faststartCapacity(request encodeRequest) int64 {
+	upload := request.OutputUpload
+	scratchLimit := int64(512 << 20)
+	if request.Codec == "av1" && request.VideoCRF > 0 {
+		// Match Core's 96 MiB per 640x360 minute. Only the long edge is
+		// known here, so use a square as the independent scratch ceiling.
+		// Validated previews can reach at most 3840x3840 for 60s (6 GiB).
+		edge := int64(request.Width)
+		av1Limit := (96 << 20) * edge * edge * int64(request.MaxDurationSeconds) / (640 * 360 * 60)
+		scratchLimit = max(scratchLimit, av1Limit)
+	}
+	return min(upload.PartSizeBytes*int64(len(upload.PartURLs)), scratchLimit)
+}
+
 // Multipart storage is not seekable. Finish the MP4 on the encoder's scratch
 // disk so FFmpeg can put the complete sample index before the media data.
 // The application still receives only progress, never the media bytes.
-func uploadFaststartVideo(ctx context.Context, writer http.ResponseWriter, args []string, upload multipartUpload, redactions []string) {
+func uploadFaststartVideo(ctx context.Context, writer http.ResponseWriter, request encodeRequest, backend string) {
+	upload := *request.OutputUpload
+	redactions := ffmpegSourceRedactions(request.InputURL, request.InputBasicAuth)
 	encoder, flusher, err := startMultipartResponse(writer)
 	if err != nil {
 		abortMultipartUploadBestEffort(upload.AbortURL)
@@ -31,7 +47,7 @@ func uploadFaststartVideo(ctx context.Context, writer http.ResponseWriter, args 
 	}
 	defer os.RemoveAll(work)
 	outputPath := filepath.Join(work, "output.mp4")
-	args = faststartOutputArgs(args, outputPath)
+	args := faststartOutputArgs(ffmpegArgs(request, backend), outputPath)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	command := mediaCommand(ctx, ffmpegExecutable, args...)
@@ -69,10 +85,7 @@ func uploadFaststartVideo(ctx context.Context, writer http.ResponseWriter, args 
 		}
 		done <- command.Wait()
 	}()
-	capacity := upload.PartSizeBytes * int64(len(upload.PartURLs))
-	// This path is for short previews, not full-length videos. Bound scratch
-	// use independently of the storage destination's permitted upload size.
-	capacity = min(capacity, int64(512*1024*1024))
+	capacity := faststartCapacity(request)
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 	nextHeartbeat := time.Now().Add(videoProgressInterval)
