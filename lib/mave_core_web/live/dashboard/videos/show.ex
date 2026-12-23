@@ -582,11 +582,18 @@ defmodule MaveCoreWeb.Dashboard.Videos.Show do
 
     case MaveCore.Playback.request_visibility(embed, visibility) do
       {:ok, updated} ->
+        message =
+          if visibility == :private and socket.assigns.show_share do
+            gettext("Making embeds private. Link settings stay the same.")
+          else
+            gettext("Playback access is being updated.")
+          end
+
         {:noreply,
          socket
          |> assign(:resource_embed, updated)
          |> assign(:show_share, false)
-         |> put_flash(:info, gettext("Playback access is being updated."))}
+         |> put_flash(:info, message)}
 
       {:error, _reason} ->
         {:noreply, put_flash(socket, :error, gettext("Playback access could not be updated."))}

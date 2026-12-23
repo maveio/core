@@ -1607,14 +1607,19 @@ defmodule MaveCore.Embeds do
     end
   end
 
-  @doc "Player snippet for a preloaded public video, without fetching dashboard analytics."
+  @doc "Watch page player without a public poster URL for protected media."
   def public_player_snippet(%Embed{space: space, asset: %{current_video: video}} = embed) do
+    poster =
+      unless MaveCore.Playback.protected?(embed) do
+        snippet_thumbnail_url(space, embed, thumbnail_cache_buster(video.id))
+      end
+
     EmbedCode.player(%{
       public_id: SettingsSerializer.public_embed_id(space, embed),
       original: %{audio_only: video.max_width in [nil, 0] and video.max_height in [nil, 0]},
       aspect_ratio: aspect_ratio_value(video),
       player_attributes: SettingsSerializer.player_attributes(embed),
-      snippet_player_poster: snippet_thumbnail_url(space, embed, thumbnail_cache_buster(video.id))
+      snippet_player_poster: poster
     })
   end
 

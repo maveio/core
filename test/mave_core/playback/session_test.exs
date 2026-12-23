@@ -45,6 +45,20 @@ defmodule MaveCore.Playback.SessionTest do
     assert {:error, :unauthorized} == Playback.authorize(expired, embed)
   end
 
+  test "expired watch tokens and tokens signed for another purpose cannot grant playback" do
+    embed = %Embed{
+      id: Ecto.UUID.generate(),
+      space_id: Ecto.UUID.generate(),
+      playback_visibility: :private,
+      playback_status: :private
+    }
+
+    expired = Playback.watch_token(embed, Ecto.UUID.generate(), System.system_time(:second) - 1)
+    dashboard = Playback.dashboard_session(embed)
+    assert {:error, :unauthorized} = Playback.authorize(expired, embed)
+    assert {:error, :unauthorized} = Playback.authorize("watch." <> dashboard.token, embed)
+  end
+
   test "malformed request token types are rejected without a crypto exception" do
     embed = %Embed{id: Ecto.UUID.generate(), space_id: Ecto.UUID.generate()}
 

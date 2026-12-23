@@ -87,7 +87,7 @@ defmodule MaveCoreWeb.VideoShareHTML do
               data-component-src={SettingsSerializer.component_src()}
               data-config={SettingsSerializer.component_config_json()}
               style={Enum.join(@media.styles, " ")}
-              {[{"embed", @media.id} | @media.attrs]}
+              {[{"token", @playback_token}, {"embed", @media.id} | @media.attrs]}
             >
               <noscript>{gettext("Enable JavaScript to play this video.")}</noscript>
             </.dynamic_tag>

@@ -161,11 +161,13 @@ defmodule MaveCoreWeb.Dashboard.Videos.ShareComponent do
           <div class="space-y-4">
             <fieldset class="space-y-2">
               <legend class="mb-2 font-medium">{gettext("Link access")}</legend>
+              <p :if={@embed.playback_visibility == :private} class="text-xs text-stone-500">
+                {gettext("Embeds still require a token.")}
+              </p>
               <label
                 :for={
                   {mode, label, detail} <- [
-                    {:unshared, gettext("Not shared"),
-                     gettext("Disables the share link. Embedded videos still play.")},
+                    {:unshared, gettext("Not shared"), gettext("Disables the share link.")},
                     {:public, gettext("Public"), gettext("Anyone with the link.")},
                     {:password, gettext("Password protected"),
                      gettext("Anyone with the link and password.")}

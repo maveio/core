@@ -1,7 +1,7 @@
 defmodule MaveCore.VideoShares do
   @moduledoc """
-  Optional, revocable watch pages. A password gates the page only.
-  Media visibility and credentials remain under Playback's control.
+  Optional, revocable watch pages. A link can grant playback of a private
+  video without changing the credentials required by its regular embed.
   """
   import Ecto.Query
   alias MaveCore.{Accounts, EmbedId, Embeds, Playback, Repo, UsageLimits}
@@ -64,19 +64,31 @@ defmodule MaveCore.VideoShares do
     end
   end
 
-  def shareable?(
-        %Embed{
-          type: :video,
-          archived: false,
-          deleted_at: nil,
-          asset: %{current_video: %{status: status}}
-        } = embed
-      )
-      when status in ["ready", "playable"], do: not Playback.protected?(embed)
+  def shareable?(%Embed{asset: %{current_video: %{status: status}}} = embed),
+    do: shareable?(embed, embed.space, status)
 
   def shareable?(_), do: false
 
+  defp shareable?(
+         %Embed{
+           type: :video,
+           archived: false,
+           deleted_at: nil,
+           playback_visibility: visibility,
+           playback_status: visibility
+         },
+         %Space{} = space,
+         status
+       )
+       when status in ["ready", "playable"] do
+    visibility == :public or (visibility == :private and Playback.available?(space))
+  end
+
+  defp shareable?(_, _, _), do: false
+
   def available?(embed), do: shareable?(embed) and access(embed.space) == :ok
+
+  def grant_ttl, do: 4 * 60 * 60
 
   def mode(%Share{password_hash: nil}), do: :public
   def mode(%Share{}), do: :password
@@ -96,16 +108,37 @@ defmodule MaveCore.VideoShares do
 
   # Start at the opt-in record. A missing link should not load video metadata.
   defp fetch_share(%{space_hash: space_hash, embed_hash: embed_hash}) do
+    from([share, e, s, a, v] in shares(),
+      left_join: settings in assoc(e, :settings),
+      where: s.hash == ^space_hash and e.hash == ^embed_hash,
+      preload: [embed: {e, space: s, settings: settings, asset: {a, current_video: v}}]
+    )
+    |> Repo.one()
+  end
+
+  # A link gets a new identity on every change. Recheck it and the current
+  # sharing policy on media requests, without loading passwords or player settings.
+  def playback_allowed?(share_id, %Embed{id: id, space_id: space_id}) do
+    from([share, e, s, _a, v] in shares(),
+      where: share.id == ^share_id and e.id == ^id and s.id == ^space_id,
+      where: e.playback_visibility == :private,
+      select: {e, s, v.status}
+    )
+    |> Repo.one()
+    |> case do
+      {embed, space, status} -> shareable?(embed, space, status) and access(space) == :ok
+      nil -> false
+    end
+  end
+
+  defp shares do
     from(share in Share,
       join: e in assoc(share, :embed),
       join: s in assoc(e, :space),
       join: a in assoc(e, :asset),
       join: v in assoc(a, :current_video),
-      left_join: settings in assoc(e, :settings),
-      where: s.hash == ^space_hash and e.hash == ^embed_hash and a.space_id == s.id,
-      preload: [embed: {e, space: s, settings: settings, asset: {a, current_video: v}}]
+      where: a.space_id == s.id
     )
-    |> Repo.one()
   end
 
   def save(user, space, id, mode, password) do

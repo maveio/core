@@ -1,6 +1,6 @@
 defmodule MaveCore.Playback do
   @moduledoc """
-  Per-embed playback access using API JWTs and internal dashboard tokens.
+  Per-embed playback access using API JWTs, dashboard sessions and watch links.
 
   Deployments supply a storage adapter implementing `MaveCore.Playback.Adapter`.
   """
@@ -11,11 +11,13 @@ defmodule MaveCore.Playback do
   alias MaveCore.Repo
   alias MaveCore.Spaces
   alias MaveCore.Spaces.Space
+  alias MaveCore.VideoShares
   alias MaveCore.Workers.PlaybackVisibilityWorker
   alias MaveCoreWeb.Endpoint
 
   @salt "media-playback-v1"
   @dashboard_ttl 86_400
+  @watch_salt "watch-playback-v1"
 
   def adapter, do: Application.get_env(:mave_core, :playback_adapter)
 
@@ -103,6 +105,30 @@ defmodule MaveCore.Playback do
   # Call only after dashboard membership authorization; never from a public route.
   def dashboard_session(%Embed{} = embed),
     do: session(embed, System.system_time(:second) + @dashboard_ttl)
+
+  # Issue only after the watch page has checked the link and its password grant.
+  def watch_token(
+        %Embed{playback_visibility: :private, playback_status: :private} = embed,
+        share_id,
+        expires_at
+      ) do
+    expires_at = min(expires_at, System.system_time(:second) + VideoShares.grant_ttl())
+    claims = {share_id, embed.id, embed.space_id, expires_at}
+    "watch." <> Phoenix.Token.sign(token_endpoint(), @watch_salt, claims)
+  end
+
+  def authorize("watch." <> token, %Embed{id: id, space_id: space_id} = embed) do
+    with {:ok, {share_id, ^id, ^space_id, expires_at}} <-
+           Phoenix.Token.verify(token_endpoint(), @watch_salt, token,
+             max_age: VideoShares.grant_ttl()
+           ),
+         true <- is_integer(expires_at) and expires_at > System.system_time(:second),
+         true <- VideoShares.playback_allowed?(share_id, embed) do
+      {:ok, expires_at}
+    else
+      _ -> {:error, :unauthorized}
+    end
+  end
 
   def authorize(token, %Embed{} = embed) do
     case authorize_dashboard(token, embed) do
