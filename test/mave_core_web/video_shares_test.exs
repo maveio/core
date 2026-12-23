@@ -2,17 +2,28 @@ defmodule MaveCoreWeb.VideoSharesTest do
   use MaveCore.DataCase, async: false
   import Phoenix.ConnTest
   import Plug.Conn
-  alias MaveCore.{Accounts, VideoShares}
+  alias MaveCore.{Accounts, Playback, VideoShares}
   alias MaveCore.Assets.{Asset, Video}
   alias MaveCore.Embeds.Embed
+  alias MaveCore.Workers.PlaybackVisibilityWorker
 
   @endpoint MaveCoreWeb.Endpoint
   @base "https://watch.example.test"
   @path "/demo1Spectrum01"
+  @media "/api/v1/playback/media" <> @path
+
+  defmodule Adapter do
+    def available?(_space), do: true
+    def apply_visibility(_embed, _visibility), do: :ok
+    def object_info(_bucket, _path, _region), do: {:ok, %{size_bytes: 64}}
+    def get(_bucket, _path, _region), do: {:ok, "#EXTM3U\nhd/playlist.m3u8\n"}
+  end
 
   setup do
     configure(:video_share_url, @base)
     configure(:usage_limits_backend, nil)
+    configure(:playback_adapter, Adapter)
+    configure(:playback_storage_adapter, Adapter)
 
     {:ok, user} = Accounts.create_user("demo-watch@example.com", %{skip_email_validation: true})
 
@@ -36,7 +47,7 @@ defmodule MaveCoreWeb.VideoSharesTest do
 
     Repo.update!(change(asset, current_video_id: video.id))
     embed = Repo.insert!(%Embed{space_id: space.id, asset_id: asset.id, hash: "Spectrum01"})
-    %{space: space, user: user, embed: embed}
+    %{space: space, user: user, embed: embed, video: video}
   end
 
   test "links are opt-in, host scoped and revocable", ctx do
@@ -47,6 +58,7 @@ defmodule MaveCoreWeb.VideoSharesTest do
     html = html_response(conn, 200)
     assert html =~ ~s(embed="demo1Spectrum01")
     assert html =~ "</mave-player>"
+    refute html =~ ~s( token=")
     assert html =~ "aspect-ratio: 16 / 9;"
     assert html =~ "background: center / contain no-repeat url("
     assert html =~ "Spectrum01/thumbnail.jpg"
@@ -111,7 +123,141 @@ defmodule MaveCoreWeb.VideoSharesTest do
     refute other_page.resp_body =~ "<mave-player"
   end
 
-  test "blocked spaces and protected or archived videos cannot be shared", ctx do
+  test "a shared video keeps its link while embedded playback becomes private", ctx do
+    assert {:ok, link} = save(ctx, :public)
+    change_visibility(ctx.embed, :private)
+    assert VideoShares.get(ctx.embed).id == link.id
+
+    conn = watch()
+    token = watch_token(conn)
+    refute conn.resp_body =~ "og:image"
+    refute conn.resp_body =~ "/thumbnail.jpg"
+    refute conn.resp_body =~ "?token="
+    assert get_resp_header(conn, "cache-control") == ["private, no-store"]
+    assert get_resp_header(conn, "referrer-policy") == ["no-referrer"]
+    assert {:ok, expires} = Playback.authorize(token, ctx.embed)
+    assert (expires - System.system_time(:second)) in 1..14_400
+    assert media(nil).status == 401
+    assert media(token).status == 200
+    assert media(token).resp_body =~ "hd/playlist.m3u8?token="
+
+    change_visibility(ctx.embed, :public)
+    refute html_response(watch(), 200) =~ ~s( token=")
+    assert media(token).status == 401
+  end
+
+  test "a private link needs an explicit grant and cannot authorize another video", ctx do
+    make_private(ctx.embed)
+    assert response(watch(), 404)
+    assert {:ok, _} = save(ctx, :public)
+    token = watch_token(watch())
+
+    other =
+      Repo.insert!(%Embed{
+        space_id: ctx.space.id,
+        asset_id: ctx.embed.asset_id,
+        hash: "Spectrum02"
+      })
+      |> make_private()
+
+    assert {:ok, _} = save(%{ctx | embed: other}, :public)
+    assert {:error, :unauthorized} = Playback.authorize(token, other)
+    assert {:error, :unauthorized} = Playback.authorize(token, %{ctx.embed | space_id: other.id})
+    assert media(token <> "changed").status == 401
+    assert :ok = VideoShares.revoke(ctx.user, ctx.space, ctx.embed.id)
+    assert media(token).status == 401
+    assert response(watch(), 404)
+    assert {:ok, _} = save(ctx, :public)
+    assert media(token).status == 401
+    assert media(watch_token(watch())).status == 200
+  end
+
+  test "private playback starts after unlocking and ends on a password change", ctx do
+    make_private(ctx.embed)
+    assert {:ok, _} = save(ctx, :public)
+    old = watch_token(watch())
+    assert {:ok, _} = save(ctx, :password, "first")
+    assert media(old).status == 401
+
+    prompt = watch()
+
+    for conn <- [prompt, unlock(prompt, "wrong")] do
+      refute conn.resp_body =~ ~s( token=")
+      refute conn.resp_body =~ "A &amp; B"
+      refute conn.resp_body =~ "data-watch-player"
+    end
+
+    grant = unlock(prompt, "first")
+    assert redirected_to(grant, 303) == @path
+    page = watch(recycle(grant))
+    token = watch_token(page)
+    refute page.resp_body =~ "og:"
+    assert media(token).status == 200
+    assert {:ok, _} = save(ctx, :password, "second")
+    assert media(token).status == 401
+    refute watch(recycle(grant)).resp_body =~ "data-watch-player"
+    new_grant = unlock(watch(), "second")
+    assert media(watch_token(watch(recycle(new_grant)))).status == 200
+  end
+
+  test "reloading a password link cannot extend playback beyond the original grant", ctx do
+    make_private(ctx.embed)
+    assert {:ok, share} = save(ctx, :password, "first")
+    deadline = System.system_time(:second) + 60
+
+    conn =
+      build_conn()
+      |> Map.put(:secret_key_base, @endpoint.config(:secret_key_base))
+      |> put_resp_cookie("_watch_access", {share.id, deadline}, sign: true, max_age: 60)
+
+    page = watch(recycle(conn))
+    assert {:ok, ^deadline} = Playback.authorize(watch_token(page), ctx.embed)
+
+    expired =
+      build_conn()
+      |> Map.put(:secret_key_base, @endpoint.config(:secret_key_base))
+      |> put_resp_cookie("_watch_access", {share.id, deadline - 120}, sign: true, max_age: 60)
+
+    refute watch(recycle(expired)).resp_body =~ "data-watch-player"
+  end
+
+  test "private audio uses the same grants and enforces current sharing restrictions", ctx do
+    Repo.update!(change(ctx.video, max_width: 0, max_height: 0))
+    private = make_private(ctx.embed)
+    assert {:ok, _} = save(ctx, :public)
+    conn = watch()
+    assert conn.resp_body =~ "<mave-audio"
+    token = watch_token(conn)
+    assert media(token).status == 200
+    assert {:ok, _} = VideoShares.set_enabled(ctx.space, false)
+    assert media(token).status == 401
+    assert response(watch(), 404)
+    assert {:ok, _} = VideoShares.set_enabled(ctx.space, true)
+    assert media(token).status == 200
+
+    for attrs <- [[archived: true], [playback_status: :publishing]] do
+      updated = Repo.update!(change(private, attrs))
+      assert response(watch(), 404)
+      assert media(token).status == 401
+      Repo.update!(change(updated, Map.take(private, Keyword.keys(attrs))))
+    end
+
+    Repo.update!(change(ctx.space, hotlink_protection_enabled: true))
+    assert response(watch(), 404)
+    assert media(token).status == 401
+  end
+
+  test "private playback requires an available adapter", ctx do
+    make_private(ctx.embed)
+    assert {:ok, _} = save(ctx, :public)
+    token = watch_token(watch())
+    Application.delete_env(:mave_core, :playback_adapter)
+    assert response(watch(), 404)
+    assert media(token).status == 401
+    assert {:error, :unavailable} = save(ctx, :public)
+  end
+
+  test "blocked spaces and pending, inconsistent or archived videos cannot be shared", ctx do
     assert {:ok, _} = save(ctx, :public)
 
     for attrs <- [
@@ -129,6 +275,36 @@ defmodule MaveCoreWeb.VideoSharesTest do
     Repo.update!(change(ctx.space, hotlink_protection_enabled: true))
     assert response(watch(), 404)
     assert {:error, :unavailable} = save(ctx, :public)
+  end
+
+  defp change_visibility(embed, visibility) do
+    Oban.Testing.with_testing_mode(:manual, fn ->
+      assert {:ok, _} = Playback.request_visibility(embed, visibility)
+      assert watch().status == 404
+    end)
+
+    assert :ok = PlaybackVisibilityWorker.perform(%Oban.Job{args: %{"embed_id" => embed.id}})
+  end
+
+  defp make_private(embed) do
+    Repo.update!(change(embed, playback_visibility: :private, playback_status: :private))
+  end
+
+  defp watch_token(conn) do
+    assert conn.status == 200
+
+    [token] =
+      conn.resp_body
+      |> LazyHTML.from_document()
+      |> LazyHTML.query("[data-watch-player]")
+      |> LazyHTML.attribute("token")
+
+    token
+  end
+
+  defp media(token) do
+    params = if token, do: %{"token" => token}, else: %{}
+    get(build_conn(), @media <> "/playlist.m3u8", params)
   end
 
   defp configure(key, value) do

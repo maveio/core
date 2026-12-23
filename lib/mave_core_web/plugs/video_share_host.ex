@@ -2,7 +2,7 @@ defmodule MaveCoreWeb.Plugs.VideoShareHost do
   @moduledoc "Isolate watch pages from the dashboard, its routes and its session."
   @behaviour Plug
   import Plug.Conn
-  alias MaveCore.VideoShares
+  alias MaveCore.{Playback, VideoShares}
   alias MaveCoreWeb.{BrowserSecurity, VideoShareHTML}
   alias MaveCoreWeb.Plugs.{EventIngestRateLimit, Maintenance}
 
@@ -59,7 +59,7 @@ defmodule MaveCoreWeb.Plugs.VideoShareHost do
     with true <- Regex.match?(~r/\A[A-Za-z0-9]+\z/, id),
          {:ok, embed, share} <- VideoShares.lookup(id) do
       case {method, VideoShares.mode(share)} do
-        {"GET", :public} -> page(conn, embed, true)
+        {"GET", :public} -> page(conn, embed, share, grant_expiry())
         {_, :password} -> password_page(conn, embed, share)
         _ -> missing(conn)
       end
@@ -78,12 +78,21 @@ defmodule MaveCoreWeb.Plugs.VideoShareHost do
 
     conn = fetch_cookies(conn, signed: [@cookie])
 
-    cond do
-      conn.method == "POST" -> unlock(conn, share)
-      conn.cookies[@cookie] == share.id -> page(conn, embed, false)
-      true -> prompt(conn, 200)
+    now = System.system_time(:second)
+
+    case {conn.method, conn.cookies[@cookie]} do
+      {"POST", _} ->
+        unlock(conn, share)
+
+      {"GET", {id, expiry}} when id == share.id and is_integer(expiry) and expiry > now ->
+        page(conn, embed, share, expiry)
+
+      _ ->
+        prompt(conn, 200)
     end
   end
+
+  defp grant_expiry, do: System.system_time(:second) + VideoShares.grant_ttl()
 
   defp unlock(conn, share) do
     conn =
@@ -99,12 +108,12 @@ defmodule MaveCoreWeb.Plugs.VideoShareHost do
 
       VideoShares.verify(share, conn.body_params["password"]) ->
         conn
-        |> put_resp_cookie(@cookie, share.id,
+        |> put_resp_cookie(@cookie, {share.id, grant_expiry()},
           sign: true,
           http_only: true,
           same_site: "Lax",
           path: conn.request_path,
-          max_age: 14_400,
+          max_age: VideoShares.grant_ttl(),
           secure: VideoShares.origin().scheme == "https"
         )
         |> put_resp_header("location", conn.request_path)
@@ -116,17 +125,21 @@ defmodule MaveCoreWeb.Plugs.VideoShareHost do
   end
 
   defp prompt(conn, status) do
-    render_watch(conn, status, nil, false)
+    render_watch(conn, status, nil, false, nil)
   end
 
-  defp page(conn, embed, public), do: render_watch(conn, 200, embed, public)
+  defp page(conn, embed, share, expiry) do
+    token = if Playback.protected?(embed), do: Playback.watch_token(embed, share.id, expiry)
+    render_watch(conn, 200, embed, VideoShares.mode(share) == :public, token)
+  end
 
-  defp render_watch(conn, status, embed, public) do
+  defp render_watch(conn, status, embed, public, token) do
     conn
     |> put_status(status)
     |> Phoenix.Controller.put_view(html: VideoShareHTML)
     |> Phoenix.Controller.render("watch.html",
       embed: embed,
+      playback_token: token,
       error: status == 403,
       public: public,
       path: conn.request_path

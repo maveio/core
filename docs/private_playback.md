@@ -35,6 +35,25 @@ Dashboard previews receive an automatic 24-hour token and refresh it before expi
 Overview thumbnails also use signed URLs, with five minutes of private browser
 caching. Private iframe snippets are omitted because they cannot pass a token.
 
+## Watch pages
+
+Private videos start without a [watch page](../README.md#share-a-watch-page).
+When sharing is enabled, the page grants temporary access to that video through
+the player. A password-protected page waits for a successful unlock. Ordinary
+embeds still need their own playback token. The watch URL contains no token.
+
+Watch tokens last at most four hours. Reloading a password-protected page does
+not extend its four-hour password grant. Changing the link mode or password,
+revoking the link or pausing sharing blocks new playback requests with the old
+token. Already buffered media and previously signed storage URLs can still play
+until the buffer runs out or those URLs expire.
+
+Keep the watch origin and signing configuration consistent across the watch
+and playback servers. Watch pages return 404 during a visibility change and
+resume with the same link settings after storage confirms the change. Before
+upgrading, review any existing links on private videos. Previously unavailable
+links will follow their saved sharing settings.
+
 ## Storage adapters
 
 Configure `:mave_core, :playback_adapter` with a module implementing

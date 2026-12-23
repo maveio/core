@@ -130,19 +130,20 @@ the default is the local dashboard origin under `/share`.
 
 Enable **Public sharing** under **Settings → Features**. Switching it off pauses
 all watch pages in that space and preserves the per-video settings.
-Open a ready public video and choose **Share** from its three-dot menu.
+Open a ready video and choose **Share** from its three-dot menu.
 Select **Public** to share immediately or **Not shared** to revoke the link.
 Selecting **Password protected** stops public access immediately. Enter a
 password and click **Set password** or press Enter to activate the protected
 link. Use **Update password** to replace an existing password.
 The URL uses the public embed ID and returns 404 while unshared. Sharing again
 restores the same address. Pages request no indexing.
-Private, archived and hotlink-protected videos are unavailable.
+Archived videos and spaces with hotlink protection cannot use watch pages.
 
-A password gates the watch page only. It leaves access to existing embeds and
-media URLs unchanged. For access control on media, see
-[private playback](docs/private_playback.md). A password grant lasts four hours
-and is invalidated when the link is removed or its password changes.
+**Link access** and [private playback](docs/private_playback.md) are independent.
+Making an embed private keeps an existing share link active once storage finishes
+updating. Anyone with the embed ID can open a **Public** link. Choose
+**Password protected** to require a password or **Not shared** to stop sharing.
+A link password leaves the playback settings of other embeds unchanged.
 
 ## Make Core your own
 
