@@ -26,6 +26,7 @@ defmodule MaveCore.Embeds do
   alias MaveCore.LegacyShortUUID
   alias MaveCore.Media.RenditionSizing
   alias MaveCore.Media.Storage
+  alias MaveCore.Playback.EmbedCode
   alias MaveCore.Playback.Media, as: PlaybackMedia
   alias MaveCore.Repo
   alias MaveCore.Spaces
@@ -1608,7 +1609,7 @@ defmodule MaveCore.Embeds do
 
   @doc "Player snippet for a preloaded public video, without fetching dashboard analytics."
   def public_player_snippet(%Embed{space: space, asset: %{current_video: video}} = embed) do
-    MaveCore.Playback.EmbedCode.player(%{
+    EmbedCode.player(%{
       public_id: SettingsSerializer.public_embed_id(space, embed),
       original: %{audio_only: video.max_width in [nil, 0] and video.max_height in [nil, 0]},
       aspect_ratio: aspect_ratio_value(video),

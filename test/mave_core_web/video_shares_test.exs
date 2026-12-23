@@ -64,7 +64,10 @@ defmodule MaveCoreWeb.VideoSharesTest do
   test "password gates metadata and player, grants expire on password change or removal", ctx do
     assert {:error, :invalid_password} = save(ctx, :password, "")
     assert {:error, :invalid_password} = save(ctx, :password, "  ")
-    assert {:ok, _} = save(ctx, :password, "sample password")
+    assert {:ok, first} = save(ctx, :password, "sample password")
+    assert {:ok, second} = save(ctx, :password, "sample password")
+    refute first.password_hash == second.password_hash
+    assert :nomatch = :binary.match(VideoShares.get(ctx.embed).password_hash, "sample password")
     conn = watch()
     html = html_response(conn, 200)
     refute html =~ "<mave-player"
