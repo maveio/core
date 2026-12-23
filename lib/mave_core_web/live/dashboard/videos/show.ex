@@ -15,6 +15,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.Show do
   alias MaveCore.Uploads.Token
   alias MaveCore.UsageLimits
   alias MaveCore.Workers.SubtitleTranslationWorker
+  alias MaveCoreWeb.Dashboard.Videos.ShareComponent
   alias MaveCoreWeb.Dashboard.Videos.VideoSettingsComponent
   alias MaveCoreWeb.DashboardRoutes
   alias MaveCoreWeb.Formatter
@@ -68,6 +69,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.Show do
      |> assign(:embed_subscription_active, false)
      |> assign(:embed_list_subscription, nil)
      |> assign(:embed_list_subscription_active, false)
+     |> assign(:show_share, false)
      |> assign(:can_create_video, true)
      |> assign(:video_creation_notice, nil)
      |> assign(:video_creation_help, nil)}
@@ -583,6 +585,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.Show do
         {:noreply,
          socket
          |> assign(:resource_embed, updated)
+         |> assign(:show_share, false)
          |> put_flash(:info, gettext("Playback access is being updated."))}
 
       {:error, _reason} ->
@@ -848,6 +851,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.Show do
         socket
         |> assign(:current_tab, tab)
         |> assign(:mode, :collection)
+        |> assign(:show_share, false)
         |> assign(:resource_embed, folder_embed)
         |> assign(:page_title, folder_name(folder_embed))
         |> assign(:video_id, id)
@@ -1039,6 +1043,11 @@ defmodule MaveCoreWeb.Dashboard.Videos.Show do
     |> assign(:persisted_settings, video.settings)
     |> assign(:player_dom_id, player_dom_id)
     |> assign(:video_ready, true)
+    |> assign(
+      :show_share,
+      MaveCore.VideoShares.visible?(video_embed.space) and
+        MaveCore.VideoShares.shareable?(video_embed)
+    )
     |> assign(:video_processing, false)
     |> assign(:processing_player_visible_after_ms, nil)
     |> assign(:replace_mode, false)
@@ -1800,18 +1809,9 @@ defmodule MaveCoreWeb.Dashboard.Videos.Show do
   end
 
   defp snippet_string(:script, video) do
-    Enum.join(
-      component_script_lines(video) ++
-        [
-          snippet_element(
-            dashboard_player_tag(video),
-            video.public_id,
-            video.player_attributes,
-            player_style_lines(video)
-          )
-        ],
-      "\n"
-    )
+    player = EmbedCode.player(video)
+    element = snippet_element(player.tag, player.id, player.attrs, player.styles)
+    Enum.join(component_script_lines(video) ++ [element], "\n")
   end
 
   defp snippet_string(:clip, video) do
@@ -1912,29 +1912,6 @@ defmodule MaveCoreWeb.Dashboard.Videos.Show do
 
   defp snippet_style_attr(style_lines) do
     ~s( style="#{SettingsSerializer.escape_attribute(Enum.join(style_lines, " "))}")
-  end
-
-  defp player_style_lines(%{original: %{audio_only: true}}),
-    do: ["display: block;", "width: 100%;"]
-
-  defp player_style_lines(video) do
-    ratio =
-      video
-      |> Map.get(:aspect_ratio, "16/9")
-      |> normalize_aspect_ratio()
-
-    background =
-      video
-      |> Map.get(:snippet_player_poster)
-      |> snippet_background_line("contain")
-
-    [
-      "display: block;",
-      "width: 100%;",
-      background,
-      "aspect-ratio: #{ratio};"
-    ]
-    |> Enum.reject(&(&1 in [nil, ""]))
   end
 
   defp clip_style_lines(video) do

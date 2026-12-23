@@ -60,6 +60,7 @@ defmodule MaveCoreWeb.Endpoint do
   plug Plug.MethodOverride
   plug Plug.Head
   plug MaveCoreWeb.Plugs.PlaybackHost
+  plug MaveCoreWeb.Plugs.VideoShareHost, otp_app: :mave_core
   plug Plug.Session, @session_options
   plug MaveCoreWeb.Router
 

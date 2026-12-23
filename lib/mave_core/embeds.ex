@@ -1606,6 +1606,17 @@ defmodule MaveCore.Embeds do
     end
   end
 
+  @doc "Player snippet for a preloaded public video, without fetching dashboard analytics."
+  def public_player_snippet(%Embed{space: space, asset: %{current_video: video}} = embed) do
+    MaveCore.Playback.EmbedCode.player(%{
+      public_id: SettingsSerializer.public_embed_id(space, embed),
+      original: %{audio_only: video.max_width in [nil, 0] and video.max_height in [nil, 0]},
+      aspect_ratio: aspect_ratio_value(video),
+      player_attributes: SettingsSerializer.player_attributes(embed),
+      snippet_player_poster: snippet_thumbnail_url(space, embed, thumbnail_cache_buster(video.id))
+    })
+  end
+
   defp snippet_thumbnail_url(%Space{} = space, %Embed{} = embed, cache_buster) do
     case current_video_from_embed(embed) do
       %Video{} ->

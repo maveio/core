@@ -54,7 +54,7 @@ defmodule MaveCoreWeb.Live.Dashboard.Settings.IndexTest do
     assert Repo.get_by(Domain, space_id: space.id, domain: "cdn.example.com")
 
     html = render(view)
-    assert html =~ "Public sharing"
+    refute html =~ "Public sharing"
     refute html =~ "toggle_public_sharing"
 
     view

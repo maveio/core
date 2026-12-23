@@ -8,6 +8,7 @@ defmodule MaveCore.UsageLimits do
 
   @callback can_create_video_embed?(Space.t()) :: :ok | {:error, term()}
   @callback can_add_space_member?(Space.t(), String.t() | atom()) :: :ok | {:error, term()}
+  @callback can_share_video?(Space.t()) :: :ok | {:error, term()}
   @callback can_view_space_data?(Space.t()) :: :ok | {:error, term()}
   @callback can_upload_file?(Space.t(), non_neg_integer() | nil) :: :ok | {:error, term()}
   @callback can_manage_audio_description?(Space.t()) :: :ok | {:error, term()}
@@ -15,7 +16,8 @@ defmodule MaveCore.UsageLimits do
   @callback can_use_audio_description?(Space.t()) :: :ok | {:error, term()}
   @callback restriction_copy(atom(), term()) :: %{optional(atom()) => String.t()}
 
-  @optional_callbacks can_view_space_data?: 1,
+  @optional_callbacks can_share_video?: 1,
+                      can_view_space_data?: 1,
                       can_upload_file?: 2,
                       can_translate_subtitles?: 1,
                       can_use_audio_description?: 1,
@@ -29,6 +31,8 @@ defmodule MaveCore.UsageLimits do
   def can_add_space_member?(%Space{} = space, role) do
     dispatch(:can_add_space_member?, [space, role])
   end
+
+  def can_share_video?(%Space{} = space), do: dispatch(:can_share_video?, [space])
 
   def can_view_space_data?(%Space{} = space) do
     dispatch(:can_view_space_data?, [space])

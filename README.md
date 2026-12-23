@@ -121,6 +121,29 @@ browser policy. Embed IDs, tokens, external theme URLs and unknown attributes
 are ignored. Only newly published player pages read these parameters. Existing
 `player.html` files stay unchanged.
 
+## Share a watch page
+
+Set `MAVE_VIDEO_SHARE_URL` to a dedicated HTTPS origin such as
+`https://watch.example.org` and route it to the Phoenix endpoint. Keep the
+original Host header and disable proxy caching on that origin. In development,
+the default is the local dashboard origin under `/share`.
+
+Enable **Public sharing** under **Settings → Features**. Switching it off pauses
+all watch pages in that space and preserves the per-video settings.
+Open a ready public video and choose **Share** from its three-dot menu.
+Select **Public** to share immediately or **Not shared** to revoke the link.
+Selecting **Password protected** stops public access immediately. Enter a
+password and click **Set password** or press Enter to activate the protected
+link. Use **Update password** to replace an existing password.
+The URL uses the public embed ID and returns 404 while unshared. Sharing again
+restores the same address. Pages request no indexing.
+Private, archived and hotlink-protected videos are unavailable.
+
+A password gates the watch page only. It leaves access to existing embeds and
+media URLs unchanged. For access control on media, see
+[private playback](docs/private_playback.md). A password grant lasts four hours
+and is invalidated when the link is removed or its password changes.
+
 ## Make Core your own
 
 See [private playback](docs/private_playback.md) for per-video access controls,
