@@ -5,7 +5,6 @@ defmodule MaveCoreWeb.Plugs.VideoShareHost do
   alias MaveCore.VideoShares
   alias MaveCoreWeb.{BrowserSecurity, VideoShareHTML}
   alias MaveCoreWeb.Plugs.{EventIngestRateLimit, Maintenance}
-  alias Phoenix.HTML.Safe
 
   @session_options [
     store: :cookie,
@@ -117,28 +116,21 @@ defmodule MaveCoreWeb.Plugs.VideoShareHost do
   end
 
   defp prompt(conn, status) do
-    html =
-      VideoShareHTML.watch(%{
-        embed: nil,
-        error: status == 403,
-        public: false,
-        path: conn.request_path
-      })
-
-    send_html(conn, status, html)
+    render_watch(conn, status, nil, false)
   end
 
-  defp page(conn, embed, public) do
-    html =
-      VideoShareHTML.watch(%{embed: embed, error: false, public: public, path: conn.request_path})
+  defp page(conn, embed, public), do: render_watch(conn, 200, embed, public)
 
-    send_html(conn, 200, html)
-  end
-
-  defp send_html(conn, status, html) do
+  defp render_watch(conn, status, embed, public) do
     conn
-    |> put_resp_content_type("text/html")
-    |> send_resp(status, Safe.to_iodata(html))
+    |> put_status(status)
+    |> Phoenix.Controller.put_view(html: VideoShareHTML)
+    |> Phoenix.Controller.render("watch.html",
+      embed: embed,
+      error: status == 403,
+      public: public,
+      path: conn.request_path
+    )
   end
 
   defp missing(conn), do: send_resp(conn, 404, "Not found")
