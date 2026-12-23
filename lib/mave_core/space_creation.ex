@@ -23,8 +23,14 @@ defmodule MaveCore.SpaceCreation do
   @callback standalone_description() :: String.t()
 
   @callback group_picker_spaces([MaveCore.Spaces.Space.t()]) :: [MaveCore.Spaces.Space.t()]
+  @callback creation_setting(MaveCore.Accounts.User.t(), MaveCore.Spaces.Space.t()) ::
+              :enabled | :disabled | :unavailable
+  @callback set_creation_enabled(MaveCore.Accounts.User.t(), MaveCore.Spaces.Space.t(), boolean()) ::
+              :ok | {:error, term()}
 
   @optional_callbacks group_picker_spaces: 1,
+                      creation_setting: 2,
+                      set_creation_enabled: 3,
                       can_create_space_for_user?: 2,
                       standalone_description: 0
 
@@ -44,11 +50,28 @@ defmodule MaveCore.SpaceCreation do
   def can_create_space_for_user?(user, current_space) do
     backend = backend()
 
-    if function_exported?(backend, :can_create_space_for_user?, 2) do
+    if Code.ensure_loaded?(backend) and
+         function_exported?(backend, :can_create_space_for_user?, 2) do
       backend.can_create_space_for_user?(user, current_space)
     else
       true
     end
+  end
+
+  def creation_setting(user, space) do
+    backend = backend()
+
+    if Code.ensure_loaded?(backend) and function_exported?(backend, :creation_setting, 2),
+      do: backend.creation_setting(user, space),
+      else: :unavailable
+  end
+
+  def set_creation_enabled(user, space, enabled) when is_boolean(enabled) do
+    backend = backend()
+
+    if Code.ensure_loaded?(backend) and function_exported?(backend, :set_creation_enabled, 3),
+      do: backend.set_creation_enabled(user, space, enabled),
+      else: {:error, :unavailable}
   end
 
   def owner_space_options_for_user(user) do

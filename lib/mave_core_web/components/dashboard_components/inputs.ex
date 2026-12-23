@@ -15,12 +15,14 @@ defmodule MaveCoreWeb.DashboardComponents.Inputs do
   """
   attr :field, Phoenix.HTML.FormField, default: nil
   attr :type, :string, default: "text"
+  attr :id, :string, default: nil
+  attr :autocomplete, :string, default: "off"
   attr :name, :string, default: nil
   attr :value, :any, default: nil
   attr :placeholder, :string, default: nil
   attr :disabled, :boolean, default: false
   attr :class, :string, default: nil
-  attr :rest, :global, include: ~w(phx-target phx-blur phx-debounce autocomplete)
+  attr :rest, :global, include: ~w(phx-target phx-blur phx-debounce required minlength maxlength)
 
   def dash_input(assigns) do
     ~H"""
@@ -40,10 +42,10 @@ defmodule MaveCoreWeb.DashboardComponents.Inputs do
         <input
           type={@type}
           name={(@field && @field.name) || @name}
-          id={(@field && @field.id) || @name}
+          id={@id || (@field && @field.id) || @name}
           value={(@field && @field.value) || @value}
           placeholder={@placeholder}
-          autocomplete="off"
+          autocomplete={@autocomplete}
           autocorrect="off"
           autocapitalize="off"
           spellcheck="false"

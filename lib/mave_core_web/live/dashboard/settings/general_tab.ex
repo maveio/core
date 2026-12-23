@@ -6,11 +6,13 @@ defmodule MaveCoreWeb.Dashboard.Settings.GeneralTab do
 
   alias MaveCore.{AccountDeletion, Accounts, GoogleOAuth, SharedStorageSpace}
   alias MaveCore.Flow
+  alias MaveCore.SpaceCreation
   alias MaveCore.Spaces
   alias MaveCore.Spaces.Domain
   alias MaveCore.Spaces.Space
   alias MaveCore.Transcription.Vocabulary
   alias MaveCore.UsageLimits
+  alias MaveCore.VideoShares
   alias Phoenix.LiveView.JS
 
   @show_flow_settings false
@@ -147,18 +149,25 @@ defmodule MaveCoreWeb.Dashboard.Settings.GeneralTab do
       <.subtitle label={gettext("Features")} icon="features" />
       <div class="mt-6">
         <.data_table>
-          <.data_table_row>
+          <.data_table_row :if={@features.sharing_visible} id="public-sharing-feature">
             <div>{gettext("Public sharing")}</div>
             <.info_hover>
               {gettext(
-                "You can use a CNAME record to share a link to individual files and folders through your own domain."
+                "Turn off all share links in this space. Turning sharing back on restores the same links and passwords."
               )}
             </.info_hover>
             <:actions>
               <div class="p-4">
                 <.toggle
+                  id="toggle-public-sharing"
                   enabled={@features.public_sharing}
-                  disabled={true}
+                  disabled={@features.sharing_disabled}
+                  aria-disabled={to_string(@features.sharing_disabled)}
+                  aria-checked={to_string(@features.public_sharing)}
+                  role="switch"
+                  aria-label={gettext("Public sharing")}
+                  phx-click="toggle_public_sharing"
+                  phx-target={@myself}
                 />
               </div>
             </:actions>
@@ -166,10 +175,24 @@ defmodule MaveCoreWeb.Dashboard.Settings.GeneralTab do
           <.data_table_row>
             <div>{gettext("Create spaces")}</div>
             <.info_hover>
-              {gettext("Create additional spaces for e.g. your customers or services.")}
+              {gettext(
+                "Allow your team to create subspaces in the dashboard. Existing subspaces stay accessible when this is off."
+              )}
             </.info_hover>
             <:actions>
-              <div class="p-4"><.toggle enabled={@features.create_spaces} disabled={true} /></div>
+              <div class="p-4">
+                <.toggle
+                  id="toggle-create-spaces"
+                  enabled={@features.create_spaces == :enabled}
+                  disabled={@features.create_spaces == :unavailable}
+                  aria-disabled={to_string(@features.create_spaces == :unavailable)}
+                  aria-checked={to_string(@features.create_spaces == :enabled)}
+                  role="switch"
+                  aria-label={gettext("Create spaces")}
+                  phx-click="toggle_create_spaces"
+                  phx-target={@myself}
+                />
+              </div>
             </:actions>
           </.data_table_row>
           <.data_table_row>
@@ -695,8 +718,29 @@ defmodule MaveCoreWeb.Dashboard.Settings.GeneralTab do
     {:noreply, socket}
   end
 
+  def handle_event("toggle_create_spaces", _params, socket) do
+    %{current_user: user, current_space: space, features: features} = socket.assigns
+
+    case SpaceCreation.set_creation_enabled(user, space, features.create_spaces == :disabled) do
+      :ok ->
+        {:noreply, reload_state(socket)}
+
+      {:error, _} ->
+        {:noreply, put_flash(socket, :error, gettext("Could not update space creation."))}
+    end
+  end
+
   def handle_event("toggle_public_sharing", _params, socket) do
-    {:noreply, socket}
+    space = socket.assigns.current_space
+
+    case VideoShares.set_enabled(space, !space.public_sharing_enabled) do
+      {:ok, updated} ->
+        {:noreply,
+         socket |> notify_parent(updated) |> assign(:current_space, updated) |> reload_state()}
+
+      {:error, _} ->
+        {:noreply, put_flash(socket, :error, gettext("Could not update public sharing."))}
+    end
   end
 
   def handle_event("toggle_hotlink_protection", _params, socket) do
@@ -940,8 +984,14 @@ defmodule MaveCoreWeb.Dashboard.Settings.GeneralTab do
       :features,
       Map.merge(
         %{
-          public_sharing: current_space.public_sharing_enabled,
-          create_spaces: false,
+          sharing_visible: not is_nil(VideoShares.origin()),
+          public_sharing: current_space.public_sharing_enabled == true,
+          sharing_disabled:
+            current_space.public_sharing_enabled != true and
+              (not VideoShares.visible?(current_space) or
+                 UsageLimits.can_share_video?(current_space) != :ok),
+          create_spaces:
+            SpaceCreation.creation_setting(socket.assigns.current_user, current_space),
           hotlink_protection: hotlink_protection_enabled?(current_space),
           hotlink_protection_disabled: SharedStorageSpace.shared?(current_space)
         },

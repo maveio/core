@@ -195,5 +195,9 @@ defmodule MaveCoreWeb.Dashboard.Settings.Index do
     socket
     |> assign(:current_space, current_space)
     |> assign(:spaces, SpaceCreation.picker_spaces(socket.assigns.current_user))
+    |> assign(
+      :can_create_space,
+      SpaceCreation.can_create_space_for_user?(socket.assigns.current_user, current_space)
+    )
   end
 end
