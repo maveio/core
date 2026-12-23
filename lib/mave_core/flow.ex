@@ -1488,6 +1488,18 @@ defmodule MaveCore.Flow do
   end
 
   defp run_handler(handler, step_definition, context, step_type, :encoding_booster) do
+    execute = fn
+      :inline -> run_handler(handler, step_definition, context, step_type, :inline)
+      :booster -> run_handler(handler, step_definition, context, step_type, :direct_booster)
+    end
+
+    case EncodingBooster.Policy.run(step_definition, context, execute) do
+      :busy -> {:error, :encoding_booster_busy, step_execution_metadata(:inline)}
+      result -> result
+    end
+  end
+
+  defp run_handler(handler, step_definition, context, step_type, :direct_booster) do
     direct_context = Map.put(context, :encoding_booster_dispatch, :direct)
 
     direct_result =
@@ -1821,6 +1833,7 @@ defmodule MaveCore.Flow do
             |> Repo.update!()
 
           replace_step_artifacts(flow_run_id, producer_step_id, artifacts)
+          EncodingBooster.Policy.persisted(completed_step_run)
 
           {flow_run_id, completed_step_run.id, completed_step_run.step_type}
         end

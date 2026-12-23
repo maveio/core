@@ -193,6 +193,15 @@ or GPU booster. Oban still owns job state, retries, validation and publication;
 the booster streams media directly to object storage. The app worker handles
 progress and metadata rather than transferring rendition bytes.
 
+To reserve local capacity for selected steps, configure a trusted module
+implementing `MaveCore.EncodingBooster.Policy` under
+`:mave_core, :encoding_booster_policy`. Its `run/3` callback invokes the
+supplied function once with `:inline` or `:booster`. It can return `:busy`
+before starting work to defer a job on the booster queues. With no policy,
+the existing booster route and fallback apply. The optional `persisted/1`
+callback runs inside the success transaction for booster results. Limit it
+to database updates for the saved attempt. Keep network calls outside it.
+
 Baseline playback renditions run before optional high-resolution and clip work.
 Completed chunks are reusable across retries. Capacity-only deferrals do not
 consume the execution retry budget. Queue and per-run limits bound background

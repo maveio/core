@@ -103,7 +103,8 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeH264LadderStepTest do
             output_upload["test_region"]
           )
 
-        {:ok, %{elapsed_ms: 5, size_bytes: byte_size(body), instance_id: "instance-test"}}
+        timing = %{elapsed_ms: 5, size_bytes: byte_size(body), instance_id: "instance-test"}
+        {:ok, Map.merge(timing, Keyword.get(config, :concat_timing, %{}))}
       end
     end
   end
@@ -260,6 +261,7 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeH264LadderStepTest do
     end
   end
 
+  @tag :chunk_join
   test "recovery replaces only the invalid cached chunk and reuses the remaining chunks" do
     fixture_path =
       Path.join(System.tmp_dir!(), "chunk-recovery-#{System.unique_integer([:positive])}")
@@ -337,8 +339,27 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeH264LadderStepTest do
       assert length(urls) == 3
       assert durations == [2.0, 2.0, 1.0]
 
-      Application.put_env(:mave_core, :encoding_booster_adapter_stub, config)
-      assert {:ok, _, _} = MediaTranscodeH264LadderStep.run(step, context)
+      # A joining adapter may have verified the identity of cached chunks.
+      # Ignore a conflicting or incomplete list and retain known producers.
+      {receipts, expected} =
+        case index do
+          0 -> {~w(conflict two three), ["instance-test"]}
+          1 -> {~w(one instance-test), ["instance-test"]}
+          2 -> {~w(one two instance-test), ~w(one two instance-test)}
+          nil -> {~w(one two three), ~w(one two three)}
+        end
+
+      verified = %{input_instance_ids: receipts, joined_locally: true}
+
+      Application.put_env(
+        :mave_core,
+        :encoding_booster_adapter_stub,
+        Keyword.put(config, :concat_timing, verified)
+      )
+
+      assert {:ok, output, _} = MediaTranscodeH264LadderStep.run(step, context)
+      assert output["encoding_booster_instances"] == expected
+      assert output["encoding_booster_concat"] == "inline"
 
       if is_integer(index) do
         assert_receive {:encoding_booster_request, _, options}

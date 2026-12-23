@@ -501,6 +501,8 @@ defmodule MaveCore.Flow.Steps.MediaExtractFrameStep do
   defp thumbnail_input_args("custom_thumbnail"),
     do: ["-format_whitelist", Signature.image_formats()]
 
+  # A single still does not benefit from a full queue of decoded frames.
+  defp thumbnail_input_args(role) when role in ["poster", "thumbnail"], do: ["-threads", "2"]
   defp thumbnail_input_args(_role), do: []
 
   defp build_ffmpeg_args(input_ref, output_path, role, codec, at_seconds) do
@@ -602,8 +604,9 @@ defmodule MaveCore.Flow.Steps.MediaExtractFrameStep do
   defp codec_fallback_args("webp"), do: ["-quality", "80"]
   defp codec_fallback_args("av1"), do: ["-crf", "24", "-preset", "6"]
 
+  # Reserve buffers for one picture even on hosts with many logical cores.
   defp codec_fallback_args("avif"),
-    do: ["-crf", "24", "-preset", "6", "-svtav1-params", "avif=1"]
+    do: ["-crf", "24", "-preset", "6", "-svtav1-params", "avif=1:lp=1:lookahead=0"]
 
   defp codec_fallback_args(_), do: []
 

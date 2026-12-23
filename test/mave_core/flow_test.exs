@@ -263,6 +263,7 @@ defmodule MaveCore.FlowTest do
     old_retry_policy = Application.get_env(:mave_core, :flow_step_retry_policy)
     old_booster_config = Application.get_env(:mave_core, :encoding_booster)
     old_booster_adapter = Application.get_env(:mave_core, :encoding_booster_adapter)
+    old_booster_policy = Application.get_env(:mave_core, :encoding_booster_policy)
     old_gpu_booster_config = Application.get_env(:mave_core, :gpu_encoding_booster)
     old_gpu_booster_adapter = Application.get_env(:mave_core, :gpu_encoding_booster_adapter)
 
@@ -280,6 +281,7 @@ defmodule MaveCore.FlowTest do
       restore_env(:flow_step_retry_policy, old_retry_policy)
       restore_env(:encoding_booster, old_booster_config)
       restore_env(:encoding_booster_adapter, old_booster_adapter)
+      restore_env(:encoding_booster_policy, old_booster_policy)
       restore_env(:gpu_encoding_booster, old_gpu_booster_config)
       restore_env(:gpu_encoding_booster_adapter, old_gpu_booster_adapter)
       restore_env(:flow_flame_caller, old_flame_caller)
@@ -1196,6 +1198,11 @@ defmodule MaveCore.FlowTest do
     end)
   end
 
+  defmodule RemotePolicy do
+    def run(_step, _context, execute), do: execute.(:booster)
+    def persisted(step), do: send(self(), {:persisted, step.status, Repo.in_transaction?()})
+  end
+
   for {mode, adapter} <- [
         success: AudioPeaksBoosterStub,
         failure: FailedEncodingBoosterAdapterStub,
@@ -1204,6 +1211,7 @@ defmodule MaveCore.FlowTest do
     @tag peaks_booster: true, peaks_mode: mode, peaks_adapter: adapter
     test "audio peaks booster routing: #{mode}", %{peaks_mode: mode, peaks_adapter: adapter} do
       enable_booster()
+      Application.put_env(:mave_core, :encoding_booster_policy, RemotePolicy)
       Application.put_env(:mave_core, :encoding_booster_adapter, adapter)
       owner = self()
 
@@ -1267,14 +1275,17 @@ defmodule MaveCore.FlowTest do
                    result
 
           refute_received :peaks_flame_fallback
+          assert_received {:persisted, "succeeded", true}
 
         :failure ->
           assert {:error, :synthetic_flame_failure} = result
           assert_received :peaks_flame_fallback
+          refute_received {:persisted, _, _}
 
         :busy ->
           assert {:error, :encoding_booster_busy} = result
           refute_received :peaks_flame_fallback
+          refute_received {:persisted, _, _}
       end
     end
   end
@@ -1315,6 +1326,55 @@ defmodule MaveCore.FlowTest do
       assert step_job.queue == "flow_booster"
       assert step_job.args["space_hash"] == "corre"
     end)
+  end
+
+  defmodule LocalPolicy do
+    def run(%{"id" => step}, %{flow_run_id: id}, execute) do
+      send(self(), {:route, id, step})
+      execute.(:inline)
+    end
+
+    def persisted(_step), do: raise("a local result cannot confirm a remote receipt")
+  end
+
+  defmodule SaturatedPolicy do
+    def run(_step, _context, _execute), do: :busy
+  end
+
+  @tag routing_policy: true
+  test "the deployment can defer work without charging a retry or acquiring a remote runner" do
+    enable_booster()
+    Application.put_env(:mave_core, :encoding_booster_policy, SaturatedPolicy)
+    {:ok, template} = Flow.create_template(%{slug: "local-policy", name: "Local policy"})
+    {:ok, _} = Flow.create_version(template.id, %{"definition" => @booster_definition})
+
+    {:ok, run} =
+      Flow.start_run(
+        template.slug,
+        %{
+          "space_hash" => "ubg50",
+          "embed_hash" => "LeDE9v86ye",
+          "source_body" => "stub-media-body",
+          "input_url" => "https://example.com/media.mp4",
+          "media_transcode_h264_ladder_mode" => "copy"
+        },
+        enqueue: false
+      )
+
+    {:ok, _} = Flow.reconcile_run(run.id, enqueue_jobs: false)
+    opts = [enqueue_coordinator: false, fair_queue: :flow_booster]
+
+    assert {:error, {:booster_capacity_busy, _}} =
+             Flow.execute_step(run.id, "video_h264_ladder", opts)
+
+    assert Repo.get_by!(StepRun, flow_run_id: run.id).attempt == 0
+    Application.put_env(:mave_core, :encoding_booster_policy, LocalPolicy)
+    assert {:ok, _} = Flow.execute_step(run.id, "video_h264_ladder", opts)
+    id = run.id
+    assert_received {:route, ^id, "video_h264_ladder"}
+    step = Repo.get_by!(StepRun, flow_run_id: run.id)
+    assert step.execution_metadata["executor"] == "inline"
+    refute step.execution_metadata["encoding_booster_used"]
   end
 
   test "eligible H264 ladder executes directly without reserving a FLAME runner" do
