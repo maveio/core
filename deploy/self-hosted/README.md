@@ -258,12 +258,12 @@ CRUD, signed tus uploads, processing, manifest/player delivery, full HLS video
 and audio decoding, measured audio peaks, private upload-bucket denial, and
 analytics readback.
 
-It needs Git, `openssl`, and Docker Compose v2 with `!reset` support. Use a
-selected Docker context, not `DOCKER_HOST`. Every run uses its own project,
-network, secrets, and volumes; it publishes no host ports or reuses existing
-environment files. Its services, volumes, and network are removed afterward;
-the image and build cache remain. Failures, including cleanup failures, return
-a nonzero exit status.
+It needs Git, `openssl`, Docker Engine 25 or later, and Docker Compose v2 with
+`!reset` support. Use a selected Docker context, not `DOCKER_HOST`. Every run
+uses its own project, network, secrets, and volumes; it publishes no host ports
+or reuses existing environment files. Its services, volumes, and network are
+removed afterward; the image and build cache remain. Failures, including
+cleanup failures, return a nonzero exit status.
 
 The printed temporary directory contains image identity and private diagnostics.
 Do not publish it: logs may contain disposable credentials and login links.

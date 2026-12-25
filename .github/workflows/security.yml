@@ -69,11 +69,17 @@ jobs:
             setpriv --reuid=65534 --regid=65534 --clear-groups --bounding-set=-all --no-new-privs \
             sh "$sandbox_sources/broker_test.sh"
 
+  # Two runners share the suite, because it needs more processor time than one has.
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [analytics, other]
     env:
       MIX_ENV: test
+      SKIP_INTEGRATION: ${{ matrix.suite == 'analytics' }}
       POSTGRES_HOST: localhost
       POSTGRES_PORT: "5433"
       CLICKHOUSE_HOST: localhost
@@ -122,30 +128,41 @@ jobs:
             _build
             priv/ua_inspector
           key: test-${{ runner.os }}-otp29.1.1-elixir1.20.4-${{ hashFiles('mix.lock') }}
-      - name: Prepare disposable media dependencies
+      - name: Prepare runner DNS
+        if: matrix.suite == 'other'
+        run: bash .github/scripts/prepare-runner-network.sh
+      - name: Build disposable MinIO
+        if: matrix.suite == 'other'
+        uses: ./.github/actions/build-image
+        with:
+          name: minio
+          context: deploy/minio
+          tag: mave-ci-minio
+          build-options: --target server
+          cached-stages: server client
+          source-hash: ${{ hashFiles('deploy/minio/**') }}
+      - name: Start disposable MinIO
+        if: matrix.suite == 'other'
         run: |
-          bash .github/scripts/install-media-deps.sh ffmpeg build-essential
-          docker build --pull --target server --tag mave-ci-minio deploy/minio
           docker run --detach --name mave-ci-minio --publish 127.0.0.1:9010:9000 \
             --env MINIO_ROOT_USER=minioadmin --env MINIO_ROOT_PASSWORD=minioadmin \
             mave-ci-minio server /data
           curl --fail --retry 20 --retry-all-errors --retry-delay 1 --max-time 5 --retry-max-time 90 http://localhost:9010/minio/health/live
       - name: Install locked dependencies and assets
         run: |
+          if [[ "$SKIP_INTEGRATION" != true ]]; then
+            media_log="$RUNNER_TEMP/media-deps.log"
+            bash .github/scripts/install-media-deps.sh ffmpeg build-essential >"$media_log" 2>&1 &
+            media_deps=$!
+          fi
           mix deps.get --check-locked
           mix assets.setup
           mix assets.build
-          mix ua_inspector.download --force
-      - name: Compile and lint
-        run: |
-          mix compile --warnings-as-errors
-          mix format --check-formatted --force
-          mix credo --strict
-          mix audit
-      - name: Run complete test suite
-        run: mix test
-      - name: Test release tooling
-        run: python3 -m unittest discover -s .github/scripts -v
+          # The cache key covers the library version that selects this data.
+          [[ -n "$(ls priv/ua_inspector 2>/dev/null)" ]] || mix ua_inspector.download --force
+          [[ -z "${media_deps:-}" ]] || wait "$media_deps" || { cat "$media_log"; exit 1; }
+      - name: Run ${{ matrix.suite }} tests
+        run: bash .github/scripts/run-test-suite.sh ${{ matrix.suite }}
 
   audit:
     runs-on: ubuntu-24.04
@@ -170,8 +187,24 @@ jobs:
         with:
           node-version: "24.21.0"
           package-manager-cache: false
+      # The test job saves these compiled dependencies.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            deps
+            _build
+            priv/ua_inspector
+          key: test-${{ runner.os }}-otp29.1.1-elixir1.20.4-${{ hashFiles('mix.lock') }}
       - run: mix deps.get --check-locked
+      - name: Compile and lint
+        run: |
+          mix compile --warnings-as-errors
+          mix format --check-formatted --force
+          mix credo --strict
+          mix audit
       - run: mix security.enforce
+      - name: Test release tooling
+        run: python3 -m unittest discover -s .github/scripts -v
       - run: npm audit --prefix assets --audit-level=high
       - name: Install verified Gitleaks binary
         run: |

@@ -1,0 +1,71 @@
+name: Build a local image
+description: Build an image on the runner and reuse its slow stages from an earlier run
+
+inputs:
+  name:
+    description: Name of the cache
+    required: true
+  context:
+    description: Build context
+    required: true
+  file:
+    description: Dockerfile, when it is not in the build context
+    default: ''
+  tag:
+    description: Tag of the local image. Without a tag, only the cached stages are built
+    default: ''
+  build-options:
+    description: Extra build-image.sh options, separated by spaces
+    default: ''
+  cached-stages:
+    description: >-
+      Stages to reuse, separated by spaces. Never list a stage that installs packages
+      for the final image, or the vulnerability scan would not see their updates
+    required: true
+  source-hash:
+    description: Hash of the files that these stages depend on
+    required: true
+  save:
+    description: Save the stages when their source files have changed
+    default: 'true'
+  fresh:
+    description: Build every stage again and replace the cache
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - id: cache
+      if: inputs.fresh != 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: /tmp/image-cache/${{ inputs.name }}
+        key: image-${{ inputs.name }}-${{ inputs.source-hash }}-${{ github.run_id }}
+        # Docker checks every reused step, so an older cache can only save less time.
+        restore-keys: |
+          image-${{ inputs.name }}-${{ inputs.source-hash }}-
+          image-${{ inputs.name }}-
+    - id: build
+      shell: bash
+      env:
+        NAME: ${{ inputs.name }}
+        CONTEXT: ${{ inputs.context }}
+        DOCKERFILE: ${{ inputs.file }}
+        TAG: ${{ inputs.tag }}
+        BUILD_OPTIONS: ${{ inputs.build-options }}
+        CACHED_STAGES: ${{ inputs.cached-stages }}
+        SAVE: ${{ inputs.save == 'true' && !contains(steps.cache.outputs.cache-matched-key, inputs.source-hash) }}
+      run: |
+        read -ra options <<<"$BUILD_OPTIONS"
+        read -ra stages <<<"$CACHED_STAGES"
+        [[ -z "$DOCKERFILE" ]] || options+=(--file "$DOCKERFILE")
+        [[ -z "$TAG" ]] || options+=(--tag "$TAG")
+        [[ "$SAVE" != true ]] || options+=(--save)
+        bash "$GITHUB_ACTION_PATH/../../scripts/build-image.sh" \
+          --context "$CONTEXT" --cache "/tmp/image-cache/$NAME" "${options[@]}" "${stages[@]}"
+        echo "save=$SAVE" >>"$GITHUB_OUTPUT"
+    - if: steps.build.outputs.save == 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: /tmp/image-cache/${{ inputs.name }}
+        key: image-${{ inputs.name }}-${{ inputs.source-hash }}-${{ github.run_id }}

@@ -19,6 +19,7 @@ import (
 func TestSparseVideoAudioChunksRemainIntact(t *testing.T) {
 	const sourceSpec = "testsrc2=size=320x180:rate=60:duration=10"
 	const filter = "setpts='PTS+floor(N/180)*200/TB'"
+	// Shorter gaps do not collect enough audio to overflow an unbounded fragment header.
 	const chunkDuration = 210.0
 	ffmpeg, err := exec.LookPath("ffmpeg")
 	if err != nil {
@@ -31,7 +32,7 @@ func TestSparseVideoAudioChunksRemainIntact(t *testing.T) {
 		t.Fatal(err)
 	}
 	source := filepath.Join(dir, "source.mp4")
-	args := []string{"-v", "error", "-f", "lavfi", "-i", sourceSpec, "-f", "lavfi", "-i", fmt.Sprintf("sine=frequency=440:sample_rate=48000:duration=%.3f", chunkDuration*3), "-map", "0:v:0", "-map", "1:a:0", "-vf", filter, "-fps_mode", "vfr", "-c:v", "libx264", "-preset", "fast", "-threads", "2", "-bf", "0", "-bsf:v", "setts=dts=DTS-5/TB", "-c:a", "aac", "-shortest", "-video_track_timescale", "600", source}
+	args := []string{"-v", "error", "-f", "lavfi", "-i", sourceSpec, "-f", "lavfi", "-i", fmt.Sprintf("sine=frequency=440:sample_rate=48000:duration=%.3f,volume=0.001", chunkDuration*3), "-map", "0:v:0", "-map", "1:a:0", "-vf", filter, "-fps_mode", "vfr", "-c:v", "libx264", "-preset", "fast", "-threads", "2", "-bf", "0", "-bsf:v", "setts=dts=DTS-5/TB", "-c:a", "ac3", "-video_track_timescale", "600", source}
 	if out, err := exec.Command(ffmpeg, args...).CombinedOutput(); err != nil {
 		t.Fatalf("generate sparse source: %v: %s", err, out)
 	}
@@ -57,13 +58,24 @@ func TestSparseVideoAudioChunksRemainIntact(t *testing.T) {
 	var urls []string
 	var expectedFrames int64
 	includeAudio := true
-	for index := 0; index < 3; index++ {
-		request := encodeRequest{InputURL: source, Operation: "video", Codec: "h264", Width: 320, VideoCRF: 20, VideoMaxrate: "4M", VideoBufsize: "8M", Preset: "faster", IncludeAudio: &includeAudio, AudioBitrate: "128k", GOPFrames: 250, KeyframeIntervalSeconds: 2, StartSeconds: float64(index) * chunkDuration, DurationSeconds: chunkDuration}
-		encodeArgs := videoFFmpegArgs(request, "cpu")
-		command := exec.Command(ffmpeg, encodeArgs...)
-		var encoded, diagnostics bytes.Buffer
-		command.Stdout, command.Stderr = &encoded, &diagnostics
-		if err := command.Run(); err != nil {
+	type chunk struct {
+		encoded, diagnostics bytes.Buffer
+		err                  error
+	}
+	var chunks [3]chunk
+	var encoders sync.WaitGroup
+	for index := range chunks {
+		encoders.Go(func() {
+			request := encodeRequest{InputURL: source, Operation: "video", Codec: "h264", Width: 320, VideoCRF: 20, VideoMaxrate: "4M", VideoBufsize: "8M", Preset: "faster", IncludeAudio: &includeAudio, AudioBitrate: "128k", GOPFrames: 250, KeyframeIntervalSeconds: 2, StartSeconds: float64(index) * chunkDuration, DurationSeconds: chunkDuration}
+			command := exec.Command(ffmpeg, videoFFmpegArgs(request, "cpu")...)
+			command.Stdout, command.Stderr = &chunks[index].encoded, &chunks[index].diagnostics
+			chunks[index].err = command.Run()
+		})
+	}
+	encoders.Wait()
+	for index := range chunks {
+		encoded, diagnostics := &chunks[index].encoded, &chunks[index].diagnostics
+		if err := chunks[index].err; err != nil {
 			t.Fatalf("encode chunk %d: %v: %s", index, err, diagnostics.String())
 		}
 		var frames int64

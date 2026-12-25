@@ -3,6 +3,7 @@
 !go.mod
 # Keep the complete encoder source and test set in the build context.
 !*.go
+!run-tests.sh
 !assets/
 !assets/play.png
 

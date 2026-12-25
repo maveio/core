@@ -7,16 +7,27 @@ on:
     paths:
       - Dockerfile
       - deploy/encoding-booster/encoder/**
+      - .github/actions/build-image/**
+      - .github/scripts/build-image.sh
       - .github/scripts/prepare-runner-network.sh
       - .github/workflows/image-security.yml
+  # Refresh the build cache on main, so the next release can use it.
+  push:
+    branches: [main]
+    paths:
+      - Dockerfile
+      - mix.lock
+      - deploy/encoding-booster/encoder/**
+  # GitHub removes caches that are unused for seven days.
   schedule:
-    - cron: "41 6 * * 1"
+    - cron: "41 6 * * 1,4"
 
 permissions:
   contents: read
 
 jobs:
   scan:
+    name: scan (${{ matrix.name }})
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
@@ -26,12 +37,25 @@ jobs:
           - name: core
             dockerfile: Dockerfile
             context: .
+            cached-stages: ffmpeg_builder builder_deps
+            sources: |
+              Dockerfile
+              mix.lock
+              config/config.exs
+              config/prod.exs
+              assets/package-lock.json
+              deploy/encoding-booster/encoder/sandbox/**
+              lib/mave_core/ua_inspector_downloader.ex
           - name: cpu-encoder
             dockerfile: deploy/encoding-booster/encoder/Dockerfile
             context: deploy/encoding-booster/encoder
+            cached-stages: ffmpeg
+            sources: deploy/encoding-booster/encoder/Dockerfile
           - name: gpu-encoder
             dockerfile: deploy/encoding-booster/encoder/Dockerfile.gpu
             context: deploy/encoding-booster/encoder
+            cached-stages: ffmpeg
+            sources: deploy/encoding-booster/encoder/Dockerfile.gpu
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -39,12 +63,16 @@ jobs:
       - name: Prepare runner DNS
         run: bash .github/scripts/prepare-runner-network.sh
       - name: Build local image without publishing
-        env:
-          IMAGE_NAME: ${{ matrix.name }}
-          DOCKERFILE: ${{ matrix.dockerfile }}
-          BUILD_CONTEXT: ${{ matrix.context }}
-        # Use the disposable runner's network rather than Docker's DNS bridge.
-        run: docker build --network host --pull --file "$DOCKERFILE" --tag "mave-scan:$IMAGE_NAME" "$BUILD_CONTEXT"
+        uses: ./.github/actions/build-image
+        with:
+          name: ${{ matrix.name }}
+          file: ${{ matrix.dockerfile }}
+          context: ${{ matrix.context }}
+          tag: mave-scan:${{ matrix.name }}
+          cached-stages: ${{ matrix.cached-stages }}
+          source-hash: ${{ hashFiles(matrix.sources) }}
+          # Scheduled and manual scans prove that a build without any cache still works.
+          fresh: ${{ github.workflow == 'Image security' && contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event_name) }}
       - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           version: v0.75.0
