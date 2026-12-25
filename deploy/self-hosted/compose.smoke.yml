@@ -1,13 +1,24 @@
 # Only used by smoke.sh, with a fresh project, private .env and owned network.
+# Check every second during startup, so a ready service does not keep the test waiting.
+x-startup: &startup
+  start_period: 60s
+  start_interval: 1s
+
 services:
+  postgres:
+    healthcheck: *startup
+  app:
+    healthcheck: *startup
   minio:
     build:
       context: ./minio
+    healthcheck: *startup
     ports: !reset []
   storage-init:
     build:
       context: ./minio
   clickhouse:
+    healthcheck: *startup
     volumes:
       - ./trust:/etc/mave-ca:ro
       - ./trust/clickhouse.xml:/etc/clickhouse-server/config.d/public-trust.xml:ro

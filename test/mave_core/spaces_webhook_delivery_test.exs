@@ -122,6 +122,10 @@ defmodule MaveCore.SpacesWebhookDeliveryTest do
   test "video.created webhook payload has no poster image before a video exists", %{
     space: space
   } do
+    # Creating the video also delivers its webhook. Keep that request local.
+    Req.default_options(plug: {Req.Test, __MODULE__})
+    Req.Test.stub(__MODULE__, &Req.Test.json(&1, %{"ok" => true}))
+
     _webhook = create_webhook(space, %{"enabled_events" => [:video_created]})
     embed = create_video_embed(space, "Created webhook video")
 

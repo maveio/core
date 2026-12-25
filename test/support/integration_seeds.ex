@@ -87,7 +87,6 @@ defmodule MaveCore.IntegrationSeeds do
 
       {_output, 0} = System.cmd("ffmpeg", args, stderr_to_stdout: true)
 
-      upload_content!(bucket, manifest_path, manifest_json, "application/json")
       upload_file!(bucket, Path.join(tmp_dir, "playlist.m3u8"), "#{@embed_hash}/playlist.m3u8")
 
       for file <- File.ls!(hls_dir) do
@@ -95,6 +94,9 @@ defmodule MaveCore.IntegrationSeeds do
         remote_path = "#{@embed_hash}/h264_sd_hls/#{file}"
         upload_file!(bucket, local_path, remote_path)
       end
+
+      # Parallel test runs treat the manifest as proof that every other file exists.
+      upload_content!(bucket, manifest_path, manifest_json, "application/json")
 
       Logger.info("MinIO seeding complete.")
       :ok
