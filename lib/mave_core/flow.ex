@@ -36,6 +36,7 @@ defmodule MaveCore.Flow do
   alias MaveCore.Flow.Steps.Support, as: StepSupport
   alias MaveCore.Languages
   alias MaveCore.LegacyShortUUID
+  alias MaveCore.Media.Operation
   alias MaveCore.Media.Storage
   alias MaveCore.Repo
   alias MaveCore.Spaces
@@ -1489,8 +1490,18 @@ defmodule MaveCore.Flow do
 
   defp run_handler(handler, step_definition, context, step_type, :encoding_booster) do
     execute = fn
-      :inline -> run_handler(handler, step_definition, context, step_type, :inline)
-      :booster -> run_handler(handler, step_definition, context, step_type, :direct_booster)
+      {:inline, processor} when is_function(processor, 3) ->
+        step = fn -> handler.run(step_definition, context) end
+
+        run_handler_with_metadata(:inline, step_type, fn ->
+          Operation.with_processor(processor, step)
+        end)
+
+      :inline ->
+        run_handler(handler, step_definition, context, step_type, :inline)
+
+      :booster ->
+        run_handler(handler, step_definition, context, step_type, :direct_booster)
     end
 
     case EncodingBooster.Policy.run(step_definition, context, execute) do

@@ -11,6 +11,7 @@ defmodule MaveCore.Flow.Steps.MediaGenerateSegmentsStep do
 
   alias MaveCore.EncodingBooster
   alias MaveCore.Flow.Steps.Support, as: StepSupport
+  alias MaveCore.Media.Operation
   alias MaveCore.Media.RenditionSizing
   alias MaveCore.Media.Storage
 
@@ -531,7 +532,13 @@ defmodule MaveCore.Flow.Steps.MediaGenerateSegmentsStep do
             codec_args(codec) ++
             ["-vf", RenditionSizing.long_edge_scale_filter(1280), output_path]
 
-        case StepSupport.run_media_cmd(ffmpeg_bin, args, progress: progress) do
+        default = fn -> StepSupport.run_media_cmd(ffmpeg_bin, args, progress: progress) end
+
+        case Operation.run(
+               {{:thumbnail, codec, candidate}, output_path},
+               input_ref,
+               default
+             ) do
           {_, 0} ->
             continue_segment_frame_read(output_path, index, candidate)
 

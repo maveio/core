@@ -11,7 +11,7 @@ defmodule MaveCore.Flow.Steps.MediaGenerateStoryboardStep do
 
   alias MaveCore.EncodingBooster
   alias MaveCore.Flow.Steps.Support, as: StepSupport
-  alias MaveCore.Media.{RenditionSizing, Storage}
+  alias MaveCore.Media.{Operation, RenditionSizing, Storage}
 
   @supported_modes ~w(auto copy ffmpeg)
   @default_max_thumbs_count 60
@@ -513,7 +513,13 @@ defmodule MaveCore.Flow.Steps.MediaGenerateStoryboardStep do
           "1"
         ] ++ codec_args(codec) ++ [output_path]
 
-      case StepSupport.run_media_cmd(ffmpeg_bin, args, progress: progress) do
+      default = fn -> StepSupport.run_media_cmd(ffmpeg_bin, args, progress: progress) end
+
+      case Operation.run(
+             {{:storyboard, codec, interval, cols, rows}, output_path},
+             input_ref,
+             default
+           ) do
         {_, 0} ->
           {:ok, output_path,
            %{

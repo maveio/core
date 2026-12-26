@@ -3,6 +3,7 @@ defmodule MaveCore.Flow.Steps.Support do
 
   alias MaveCore.Flow.ProgressReporter
   alias MaveCore.Media.Command
+  alias MaveCore.Media.Operation
   alias MaveCore.Media.Storage
   alias MaveCore.PublicHttpUrl
   alias MaveCore.SafeFile
@@ -1090,7 +1091,9 @@ defmodule MaveCore.Flow.Steps.Support do
              opts
            ),
          {:ok, args} <- context.build_args.(input_ref) do
-      case run_media_cmd(context.ffmpeg_bin, args, media_cmd_opts(context.opts)) do
+      default = fn -> run_media_cmd(context.ffmpeg_bin, args, media_cmd_opts(context.opts)) end
+
+      case Operation.run(context.opts[:media_operation], input_ref, default) do
         {output, 0} -> validate_ffmpeg_output(output, context)
         {output, status} -> {:error, {output, status}}
       end

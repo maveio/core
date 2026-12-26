@@ -143,6 +143,7 @@ defmodule MaveCore.Flow.Steps.MediaGenerateAudioPeaksStep do
                source_url,
                outputs,
                &{:ok, ffmpeg_args(&1, path, duration)},
+               media_operation: {{:peaks, duration}, path},
                progress: progress,
                preferred_storage_step_id: "transcode_audio"
              ),

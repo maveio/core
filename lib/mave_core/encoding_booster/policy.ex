@@ -8,12 +8,20 @@ defmodule MaveCore.EncodingBooster.Policy do
   work. The queue retains ownership of retries. Never choose an executor from
   request data. The default is the configured booster with its usual fallback.
 
+  Pass `{:inline, processor}` to substitute a synchronous media operation
+  while retaining the step's storage and publication logic. See
+  `MaveCore.Media.Operation`. Retry a declined step only if no previous
+  operation in the step could have published an artifact.
+
   `persisted/1` runs inside the success transaction for booster results.
   Use it only to reconcile local records for the exact saved attempt. It
   must not perform network calls or start new work.
   """
 
-  @callback run(map(), map(), (:booster | :inline -> tuple())) :: tuple() | :busy
+  @callback run(map(), map(), (:booster
+                               | :inline
+                               | {:inline, MaveCore.Media.Operation.processor()} ->
+                                 tuple() | :declined)) :: tuple() | :busy
   @callback persisted(struct()) :: term()
   @optional_callbacks persisted: 1
 

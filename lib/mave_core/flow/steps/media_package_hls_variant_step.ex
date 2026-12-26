@@ -12,7 +12,7 @@ defmodule MaveCore.Flow.Steps.MediaPackageHlsVariantStep do
   alias MaveCore.EncodingBooster
   alias MaveCore.EncodingBooster.HLSUpload
   alias MaveCore.Flow.Steps.Support, as: StepSupport
-  alias MaveCore.Media.{HlsBandwidth, Storage}
+  alias MaveCore.Media.{HlsBandwidth, Operation, Storage}
 
   @variant_profiles %{
     "sd" => %{bandwidth: 3_000_000, resolution: "842x480"},
@@ -629,7 +629,9 @@ defmodule MaveCore.Flow.Steps.MediaPackageHlsVariantStep do
       playlist_path
     ]
 
-    case StepSupport.run_media_cmd(ffmpeg_bin, args, progress: progress) do
+    default = fn -> StepSupport.run_media_cmd(ffmpeg_bin, args, progress: progress) end
+
+    case Operation.run({:hls_video, hls_dir}, input_path, default) do
       {_output, 0} ->
         :ok
 
