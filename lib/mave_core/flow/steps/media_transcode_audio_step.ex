@@ -815,6 +815,7 @@ defmodule MaveCore.Flow.Steps.MediaTranscodeAudioStep do
                source_url,
                dependency_outputs,
                &build_ffmpeg_args(&1, output_path, codec, stream_selector),
+               media_operation: {{:audio, codec, container, stream_selector}, output_path},
                validate_output: fn -> StepSupport.validate_media_file(output_path, :audio) end,
                progress: progress
              ),
