@@ -2,6 +2,8 @@ defmodule MaveCoreWeb.Live.Auth.IndexTest do
   use MaveCoreWeb.ConnCase, async: false
 
   alias MaveCore.Accounts
+  alias MaveCore.Accounts.UserToken
+  alias MaveCore.Repo
 
   import Phoenix.LiveViewTest
   import Swoosh.TestAssertions
@@ -297,6 +299,36 @@ defmodule MaveCoreWeb.Live.Auth.IndexTest do
     |> render_submit()
 
     assert_email_sent(subject: "Mave Core login verification", to: email)
+  end
+
+  test "repeating a pending signup sends another verification link usable hours later", %{
+    conn: conn
+  } do
+    email = "signup-resend@example.com"
+    {:ok, user} = Accounts.register_public_user(email, &"/videos?token=#{&1}")
+    assert_email_sent(to: email)
+
+    original = Repo.get_by!(UserToken, user_id: user.id)
+
+    Repo.update!(
+      Ecto.Changeset.change(original, inserted_at: DateTime.add(DateTime.utc_now(), -1, :day))
+    )
+
+    {:ok, view, _html} = live(conn, "/signup")
+    view |> form("#login_form", %{"signup" => %{"email" => email}}) |> render_submit()
+
+    assert_received {:email, %{subject: "Mave Core signup verification", text_body: body}}
+    [_, token] = Regex.run(~r/\?token=([\w-]+)/, body)
+    {:ok, query} = UserToken.verify_email_token_query(token, "signup")
+    resent = Repo.one!(query)
+
+    Repo.update!(
+      Ecto.Changeset.change(resent, inserted_at: DateTime.add(DateTime.utc_now(), -12, :hour))
+    )
+
+    response = get(conn, "/videos?token=#{token}")
+    assert get_session(response, :user_token)
+    assert Accounts.get_user_by_email(email).confirmed_at
   end
 
   test "signup magic link uses the canonical domain instead of the request host", %{conn: conn} do

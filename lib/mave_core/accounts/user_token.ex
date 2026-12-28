@@ -8,6 +8,7 @@ defmodule MaveCore.Accounts.UserToken do
   @rand_size 32
 
   @login_validity_in_minutes 15
+  @signup_validity_in_hours 24
   @invite_validity_in_days 1
   @session_validity_in_days 60
 
@@ -86,7 +87,7 @@ defmodule MaveCore.Accounts.UserToken do
             preload: ^@user_preloads
           )
 
-        {:ok, query}
+        {:ok, restrict_signup_reuse(query, context)}
 
       :error ->
         :error
@@ -105,6 +106,19 @@ defmodule MaveCore.Accounts.UserToken do
     from(t in __MODULE__, where: t.login_token_id == ^login_token.id and t.context == "session")
   end
 
+  # Mail scanners may open the link first. After confirmation, keep only the
+  # normal login window measured from issuance, never from the latest visit.
+  defp restrict_signup_reuse(query, "signup") do
+    where(
+      query,
+      [token, user],
+      is_nil(user.confirmed_at) or token.inserted_at > ago(@login_validity_in_minutes, "minute")
+    )
+  end
+
+  defp restrict_signup_reuse(query, _context), do: query
+
+  defp validity_in_seconds_for_context("signup"), do: @signup_validity_in_hours * 60 * 60
   defp validity_in_seconds_for_context("login"), do: @login_validity_in_minutes * 60
   defp validity_in_seconds_for_context("invite"), do: @invite_validity_in_days * 24 * 60 * 60
   defp validity_in_seconds_for_context(_), do: @login_validity_in_minutes * 60

@@ -60,19 +60,18 @@ defmodule MaveCore.Accounts do
   end
 
   def can_create_new_login_token(email, minutes \\ 2) do
-    can_create_email_token(email, "login", minutes)
+    can_create_email_token(email, ["login", "signup"], minutes)
   end
 
   def can_create_new_invite_token(email, minutes \\ 2) do
-    can_create_email_token(email, "invite", minutes)
+    can_create_email_token(email, ["invite"], minutes)
   end
 
-  defp can_create_email_token(email, context, minutes)
-       when is_binary(email) and is_binary(context) do
+  defp can_create_email_token(email, contexts, minutes) when is_binary(email) do
     query =
       from(t in UserToken,
         where:
-          t.sent_to == ^email and t.context == ^context and
+          t.sent_to == ^email and t.context in ^contexts and
             t.inserted_at > ago(^minutes, "minute") and is_nil(t.invalidated_at)
       )
 
@@ -117,9 +116,7 @@ defmodule MaveCore.Accounts do
            :ok <- ensure_public_registration_available(),
            nil <- get_user_by_email(email),
            {:ok, user} <- register_user(%{email: email, confirmed_at: nil}, []),
-           {:ok, token} <- insert_email_token(user, "login"),
-           {:ok, _metadata} <-
-             UserNotifier.deliver_signup_instructions(user, signup_url_fun.(token)) do
+           {:ok, _metadata} <- deliver_user_signup_instructions(user, signup_url_fun) do
         preload_user_space(user)
       else
         %User{} -> Repo.rollback(:already_registered)
@@ -433,13 +430,18 @@ defmodule MaveCore.Accounts do
     UserNotifier.deliver_login_instructions(user, login_url_fun.(encoded_token))
   end
 
-  def deliver_user_signup_instructions(%User{} = user, signup_url_fun)
+  def deliver_user_signup_instructions(%User{confirmed_at: nil} = user, signup_url_fun)
       when is_function(signup_url_fun, 1) do
-    encoded_token = generate_user_login_token(user)
-    UserNotifier.deliver_signup_instructions(user, signup_url_fun.(encoded_token))
+    with {:ok, token} <- insert_email_token(user, "signup") do
+      UserNotifier.deliver_signup_instructions(user, signup_url_fun.(token))
+    end
   end
 
-  def login_user(token), do: login_user(token, "login")
+  def deliver_user_signup_instructions(%User{} = user, signup_url_fun) do
+    deliver_user_login_instructions(user, signup_url_fun)
+  end
+
+  def login_user(token), do: login_user(token, ["login", "signup"])
 
   def login_user(token, contexts) when is_list(contexts) do
     Enum.find_value(contexts, {:error, "couldn't login to account"}, fn context ->

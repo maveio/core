@@ -52,7 +52,7 @@ defmodule MaveCoreWeb.UserAuth do
       )
       when is_binary(token) and byte_size(token) <= 128 do
     with nil <- stale_invite_redirect_path(conn.params),
-         {:ok, {user, login_token}} <- Accounts.login_user(token, ["login", "invite"]),
+         {:ok, {user, login_token}} <- Accounts.login_user(token, ["login", "signup", "invite"]),
          true <- valid_token_login?(login_token, user, conn.params) do
       log_in_token_user(conn, user, login_token)
     else
