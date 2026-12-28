@@ -11,8 +11,9 @@ defmodule MaveCoreWeb.VideoShareHTML do
     title =
       if embed, do: embed.asset.name || gettext("Video"), else: gettext("Password protected")
 
-    assigns =
-      Map.merge(assigns, %{title: title, media: embed && Embeds.public_player_snippet(embed)})
+    media = embed && Embeds.public_player_snippet(embed)
+    image = if assigns.public, do: Embeds.link_preview_image_url(embed, media.poster)
+    assigns = Map.merge(assigns, %{title: title, media: media, image: image})
 
     ~H"""
     <!DOCTYPE html>
@@ -23,11 +24,8 @@ defmodule MaveCoreWeb.VideoShareHTML do
         <meta name="robots" content="noindex,nofollow" />
         <title>{@title} · mave</title>
         <meta :if={@public} property="og:title" content={@title} />
-        <meta
-          :if={@public && @media.poster}
-          property="og:image"
-          content={@media.poster}
-        />
+        <meta :if={@image} property="og:image" content={@image} />
+        <meta :if={@image} name="twitter:card" content="summary_large_image" />
         <meta :if={@public} property="og:url" content={VideoShares.url(@embed)} />
         <style>
           * { box-sizing: border-box }

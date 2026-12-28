@@ -1623,6 +1623,47 @@ defmodule MaveCore.Embeds do
     })
   end
 
+  # Videos often open on a black or fading frame, which makes an empty link preview.
+  @link_preview_max_seconds 5.0
+
+  @doc """
+  Image for link previews of a public watch page.
+
+  Uses the poster someone chose. Without one, it uses a frame a few seconds into
+  the video instead of the first, provided there is a stream to take it from.
+  """
+  def link_preview_image_url(_embed, nil), do: nil
+
+  def link_preview_image_url(
+        %Embed{space: space, settings: settings, asset: %{current_video: video}} = embed,
+        poster
+      ) do
+    if is_number(video.duration) and video.duration > 0 and
+         generated_thumbnail_poster_settings?(settings) and opening_frame_thumbnail?(video) do
+      seconds = min(video.duration / 2, @link_preview_max_seconds)
+
+      space
+      |> SettingsSerializer.link_preview_frame_url(embed, seconds)
+      |> with_cache_buster(thumbnail_cache_buster(video.id))
+    else
+      poster
+    end
+  end
+
+  defp opening_frame_thumbnail?(%Video{id: video_id}) do
+    renditions =
+      from(r in "renditions",
+        where: r.video_id == type(^video_id, MaveCore.Ecto.LegacyShortUUID),
+        where: r.progress >= 100,
+        where: r.type == "custom_thumbnail" or r.container == "hls",
+        select: {r.type, r.container}
+      )
+      |> Repo.all()
+
+    Enum.any?(renditions, &match?({"video", "hls"}, &1)) and
+      not Enum.any?(renditions, &match?({"custom_thumbnail", _}, &1))
+  end
+
   defp snippet_thumbnail_url(%Space{} = space, %Embed{} = embed, cache_buster) do
     case current_video_from_embed(embed) do
       %Video{} ->
