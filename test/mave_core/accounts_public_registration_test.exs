@@ -4,6 +4,7 @@ defmodule MaveCore.AccountsPublicRegistrationTest do
   import Swoosh.TestAssertions
 
   alias MaveCore.Accounts
+  alias MaveCore.Accounts.UserToken
   alias MaveCore.Spaces.Space
 
   setup do
@@ -30,6 +31,43 @@ defmodule MaveCore.AccountsPublicRegistrationTest do
     assert is_nil(user.current_space_membership_id)
     assert Repo.aggregate(Space, :count, :id) == 0
     assert_email_sent(subject: "Mave Core signup verification", to: email)
+  end
+
+  test "signup allows 24 hours for confirmation but does not extend login access" do
+    {user, token} = pending_signup()
+    refute Accounts.can_create_new_login_token(user.email)
+
+    age_token(user, 24 * 60 - 1)
+    assert {:ok, _} = Accounts.login_user(token)
+    assert Accounts.get_user_by_email(user.email).confirmed_at
+    assert {:error, _} = Accounts.login_user(token)
+  end
+
+  test "signup expires after 24 hours even if the account is still pending" do
+    {user, token} = pending_signup()
+    age_token(user, 24 * 60 + 1)
+    assert {:error, _} = Accounts.login_user(token)
+    refute Accounts.get_user_by_email(user.email).confirmed_at
+  end
+
+  test "a scanner visit preserves the original 15-minute login window" do
+    {user, token} = pending_signup()
+    assert {:ok, _} = Accounts.login_user(token)
+    assert {:ok, _} = Accounts.login_user(token)
+    age_token(user, 16)
+    assert {:error, _} = Accounts.login_user(token)
+  end
+
+  test "a pending account still gets only 15 minutes for a regular login link" do
+    {user, signup_token} = pending_signup()
+    age_token(user, 16)
+    login_token = Accounts.generate_user_login_token(user)
+    login = Repo.get_by!(UserToken, user_id: user.id, context: "login")
+    Repo.update!(change(login, inserted_at: DateTime.add(DateTime.utc_now(), -16, :minute)))
+
+    assert {:error, _} = Accounts.login_user(login_token)
+    assert {:ok, _} = user |> Accounts.generate_user_login_token() |> Accounts.login_user()
+    assert {:error, _} = Accounts.login_user(signup_token)
   end
 
   test "disabled public registration writes nothing" do
@@ -96,6 +134,22 @@ defmodule MaveCore.AccountsPublicRegistrationTest do
 
     assert logged_in_user.id == existing_user.id
     refute Accounts.get_user_by_email("new-google-policy@example.com")
+  end
+
+  defp pending_signup do
+    {:ok, user} =
+      Accounts.register_public_user("pending@example.com", fn token ->
+        send(self(), {:signup_token, token})
+        signup_url(token)
+      end)
+
+    assert_received {:signup_token, token}
+    {user, token}
+  end
+
+  defp age_token(user, minutes) do
+    token = Repo.get_by!(UserToken, user_id: user.id)
+    Repo.update!(change(token, inserted_at: DateTime.add(DateTime.utc_now(), -minutes, :minute)))
   end
 
   defp signup_url(token), do: "https://manage.example.test/videos?token=#{token}"

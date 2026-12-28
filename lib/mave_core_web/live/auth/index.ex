@@ -323,7 +323,7 @@ defmodule MaveCoreWeb.Auth.Index do
   defp maybe_send_existing_user_link(user, path, request_base_url) do
     if Accounts.can_create_new_login_token(user.email) do
       user
-      |> Accounts.deliver_user_login_instructions(&build_login_link(path, &1, request_base_url))
+      |> Accounts.deliver_user_signup_instructions(&build_login_link(path, &1, request_base_url))
       |> normalize_signup_delivery_result()
     else
       :ok
