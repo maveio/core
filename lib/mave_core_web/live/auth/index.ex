@@ -161,15 +161,9 @@ defmodule MaveCoreWeb.Auth.Index do
   end
 
   defp maybe_send_login_link(email, path, request_base_url) do
-    with %{} = user <- Accounts.get_user_by_email(email),
-         true <- Accounts.can_create_new_login_token(email) do
-      Accounts.deliver_user_login_instructions(
-        user,
-        &build_login_link(path, &1, request_base_url)
-      )
-    else
-      _ -> :ok
-    end
+    email
+    |> Accounts.get_user_by_email()
+    |> maybe_send_existing_user_link(path, request_base_url)
   end
 
   defp signup_errors(changeset, terms_accepted?, country, country_options, policy) do
