@@ -130,6 +130,20 @@ jobs:
             --env MINIO_ROOT_USER=minioadmin --env MINIO_ROOT_PASSWORD=minioadmin \
             mave-ci-minio server /data
           curl --fail --retry 20 --retry-all-errors --retry-delay 1 --max-time 5 --retry-max-time 90 http://localhost:9010/minio/health/live
+      # Erlang rejects the certificate chain that GitHub now sends, so Mix cannot
+      # download this itself when the cache is empty.
+      - name: Download the pinned Tailwind release
+        env:
+          TAILWIND_VERSION: "4.1.12"
+          TAILWIND_SHA256: 5eeee66ea237eae9a160fa3314fd0cf76ab993551a99fafb16fa1db6c6b90289
+        run: |
+          grep -A1 '^config :tailwind,' config/config.exs | grep -q "version: \"$TAILWIND_VERSION\""
+          target="_build/tailwind-linux-x64-$TAILWIND_VERSION"
+          mkdir -p _build
+          curl --fail --silent --show-error --location --retry 5 --output "$target" \
+            "https://github.com/tailwindlabs/tailwindcss/releases/download/v$TAILWIND_VERSION/tailwindcss-linux-x64"
+          echo "$TAILWIND_SHA256  $target" | sha256sum --check
+          chmod +x "$target"
       - name: Install locked dependencies and assets
         run: |
           mix deps.get --check-locked
