@@ -3,8 +3,8 @@ defmodule MaveCoreWeb.VideoSharesTest do
   import Phoenix.ConnTest
   import Plug.Conn
   alias MaveCore.{Accounts, Playback, VideoShares}
-  alias MaveCore.Assets.{Asset, Video}
-  alias MaveCore.Embeds.Embed
+  alias MaveCore.Assets.{Asset, Rendition, Video}
+  alias MaveCore.Embeds.{Embed, EmbedSettings}
   alias MaveCore.Workers.PlaybackVisibilityWorker
 
   @endpoint MaveCoreWeb.Endpoint
@@ -48,6 +48,33 @@ defmodule MaveCoreWeb.VideoSharesTest do
     Repo.update!(change(asset, current_video_id: video.id))
     embed = Repo.insert!(%Embed{space_id: space.id, asset_id: asset.id, hash: "Spectrum01"})
     %{space: space, user: user, embed: embed, video: video}
+  end
+
+  test "link previews skip the opening frame unless a poster was chosen", ctx do
+    assert {:ok, _} = save(ctx, :public)
+    assert og_image() =~ "Spectrum01/thumbnail.jpg"
+
+    insert_rendition(ctx.video, :video, :hls)
+    assert og_image() =~ "/demo1Spectrum01.jpg?time=5&width=1280"
+
+    Repo.update!(change(ctx.video, duration: 3.0))
+    assert og_image() =~ "/demo1Spectrum01.jpg?time=1.5&width=1280"
+
+    settings =
+      Repo.insert!(%EmbedSettings{
+        space_id: ctx.space.id,
+        poster: :timecode,
+        poster_time_seconds: 8.0
+      })
+
+    embed = Repo.update!(change(ctx.embed, embed_settings_id: settings.id))
+    assert og_image() =~ "Spectrum01/thumbnail.jpg"
+
+    Repo.update!(change(embed, embed_settings_id: nil))
+    assert og_image() =~ "/demo1Spectrum01.jpg"
+
+    insert_rendition(ctx.video, :custom_thumbnail, :jpg)
+    assert og_image() =~ "Spectrum01/thumbnail.jpg"
   end
 
   test "links are opt-in, host scoped and revocable", ctx do
@@ -300,6 +327,22 @@ defmodule MaveCoreWeb.VideoSharesTest do
       |> LazyHTML.attribute("token")
 
     token
+  end
+
+  defp og_image do
+    html = LazyHTML.from_document(html_response(watch(), 200))
+    [image] = html |> LazyHTML.query("meta[property='og:image']") |> LazyHTML.attribute("content")
+    image
+  end
+
+  defp insert_rendition(video, type, container) do
+    Repo.insert!(%Rendition{
+      video_id: video.id,
+      rendition_key: "Spectrum01/#{type}.#{container}",
+      type: type,
+      container: container,
+      progress: 100.0
+    })
   end
 
   defp media(token) do

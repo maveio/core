@@ -138,6 +138,12 @@ defmodule MaveCore.Embeds.SettingsSerializer do
     "#{poster_image_base_url(space_hash, embed_hash)}?time=#{normalize_time(time)}"
   end
 
+  @doc "JPEG frame sized for link previews, since not every crawler reads WebP."
+  @spec link_preview_frame_url(Space.t(), Embed.t(), number()) :: String.t()
+  def link_preview_frame_url(%Space{} = space, %Embed{} = embed, time) do
+    "#{image_base_url()}/#{public_embed_id(space, embed)}.jpg?time=#{normalize_time(time)}&width=1280"
+  end
+
   @spec poster_image_base_url(Space.t() | String.t(), Embed.t() | String.t()) :: String.t()
   def poster_image_base_url(%Space{hash: space_hash}, %Embed{hash: embed_hash}),
     do: poster_image_base_url(space_hash, embed_hash)
