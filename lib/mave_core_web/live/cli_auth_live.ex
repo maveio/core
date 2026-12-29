@@ -11,10 +11,12 @@ defmodule MaveCoreWeb.CliAuthLive do
   def mount(params, _session, socket) do
     user_code = Map.get(params, "user_code", "")
     {state, authorization} = authorization_state(user_code)
+    client = client(authorization)
 
     {:ok,
      socket
-     |> assign(:page_title, "Authorize Mave CLI")
+     |> assign(:page_title, "Authorize #{client.name}")
+     |> assign(:client, client)
      |> assign(:state, state)
      |> assign(:authorization, authorization)
      |> assign(:code_form, to_form(%{"user_code" => user_code}, as: :authorization))
@@ -53,7 +55,7 @@ defmodule MaveCoreWeb.CliAuthLive do
     else
       nil -> {:noreply, put_flash(socket, :error, "Choose a space you can access.")}
       {:error, :expired_token} -> {:noreply, assign(socket, :state, :expired)}
-      {:error, _reason} -> {:noreply, put_flash(socket, :error, "Could not authorize the CLI.")}
+      {:error, _reason} -> {:noreply, put_flash(socket, :error, "Could not authorize access.")}
     end
   end
 
@@ -95,9 +97,11 @@ defmodule MaveCoreWeb.CliAuthLive do
           />
         </div>
         <div class="mb-6 text-center">
-          <p class="text-xs font-medium uppercase tracking-[0.18em] text-blue-400">Mave CLI</p>
+          <p class="text-xs font-medium uppercase tracking-[0.18em] text-blue-400">
+            {@client.name}
+          </p>
           <h1 id="cli-auth-title" class="mt-2 text-lg font-medium text-stone-700">
-            {authorization_title(@state)}
+            {authorization_title(@state, @client)}
           </h1>
         </div>
 
@@ -128,7 +132,9 @@ defmodule MaveCoreWeb.CliAuthLive do
                 <p id="cli-auth-device-name" class="break-words text-sm font-medium text-stone-600">
                   {@authorization.client_metadata["device_name"]}
                 </p>
-                <p class="mt-1 text-xs text-stone-400">Device name provided by the CLI</p>
+                <p class="mt-1 text-xs text-stone-400">
+                  Device name provided by {@client.source}
+                </p>
               </div>
               <div class="mb-5 rounded-md bg-white px-4 py-3 text-center shadow-sm shadow-stone-200 ring-1 ring-stone-200/50">
                 <div class="text-[0.65rem] uppercase tracking-wider text-stone-400">
@@ -142,10 +148,10 @@ defmodule MaveCoreWeb.CliAuthLive do
                 </div>
               </div>
               <p class="mb-5 text-center text-xs leading-5 text-stone-500">
-                Check that this code matches the one in your terminal.
+                Check that this code matches the one in {@client.place}.
               </p>
               <p class="text-sm leading-6 text-stone-500">
-                This grants <strong class="font-medium text-stone-600">Mave CLI</strong>
+                This grants <strong class="font-medium text-stone-600">{@client.name}</strong>
                 read and write access to videos and collections in the selected space.
               </p>
               <.form for={@approval_form} id="cli-auth-approval-form" phx-submit="authorize">
@@ -169,7 +175,7 @@ defmodule MaveCoreWeb.CliAuthLive do
                     loading_on_submit
                     loading_label="Authorizing…"
                   >
-                    Authorize Mave CLI
+                    Authorize {@client.name}
                   </.dash_button>
                 </div>
               </.form>
@@ -186,7 +192,7 @@ defmodule MaveCoreWeb.CliAuthLive do
             <% :approved -> %>
               <.result
                 id="cli-auth-approved"
-                message="Return to your terminal to continue. You can close this window."
+                message={"Return to #{@client.place}. You can close this window."}
               />
               <.link
                 id="cli-auth-settings"
@@ -208,12 +214,12 @@ defmodule MaveCoreWeb.CliAuthLive do
             <% :expired -> %>
               <.result
                 id="cli-auth-expired"
-                message="Return to the CLI and start login again to receive a new code."
+                message="Go back to where you started and try again to receive a new code."
               />
             <% :invalid -> %>
               <.result
                 id="cli-auth-invalid"
-                message="Check the code in your terminal or start login again."
+                message="Check the code, or go back to where you started and try again."
               />
               <.link
                 navigate={~p"/cli/auth"}
@@ -225,7 +231,7 @@ defmodule MaveCoreWeb.CliAuthLive do
         </div>
 
         <div class="mb-5 mt-1 text-center text-[0.65rem] leading-4 text-stone-400 text-opacity-70">
-          Only authorize a CLI login that you started yourself.
+          Only authorize a login that you started yourself.
         </div>
       </section>
 
@@ -260,11 +266,21 @@ defmodule MaveCoreWeb.CliAuthLive do
     """
   end
 
-  defp authorization_title(:approved), do: "Authorization complete"
-  defp authorization_title(:denied), do: "Authorization cancelled"
-  defp authorization_title(:expired), do: "Code expired"
-  defp authorization_title(:invalid), do: "Code not found"
-  defp authorization_title(_state), do: "Connect your terminal"
+  defp authorization_title(:approved, _client), do: "Authorization complete"
+  defp authorization_title(:denied, _client), do: "Authorization cancelled"
+  defp authorization_title(:expired, _client), do: "Code expired"
+  defp authorization_title(:invalid, _client), do: "Code not found"
+  defp authorization_title(_state, client), do: "Connect #{client.place}"
+
+  # Clients name themselves, so only ones we know are shown by name.
+  defp client(%{client_metadata: metadata}) do
+    case CliAuthorizations.client_name(metadata) do
+      "Mave CLI" -> client(nil)
+      name -> %{name: name, source: name, place: name}
+    end
+  end
+
+  defp client(nil), do: %{name: "Mave CLI", source: "the CLI", place: "your terminal"}
 
   defp authorization_state(""), do: {:enter, nil}
 

@@ -5,6 +5,7 @@ defmodule MaveCoreWeb.CliAuthLiveTest do
 
   alias MaveCore.Accounts
   alias MaveCore.CliAuthorizations
+  alias MaveCore.Spaces
 
   test "requires login and preserves the authorization path", %{conn: conn} do
     conn = get(conn, "/cli/auth/ABCDE-FGHIJ")
@@ -90,6 +91,35 @@ defmodule MaveCoreWeb.CliAuthLiveTest do
 
     assert has_element?(view, "#cli-auth-approval-form")
     assert {:error, :authorization_pending} = CliAuthorizations.exchange(code)
+  end
+
+  test "names a known client on the page and on the key", %{conn: conn} do
+    {conn, space} = authenticated_conn_with_space(conn)
+
+    {:ok, %{authorization: authorization, device_code: code}} =
+      CliAuthorizations.create_authorization(client_metadata: %{"client" => "jetplane"})
+
+    {:ok, view, _html} = live(conn, "/cli/auth/#{authorization.user_code}")
+    assert has_element?(view, "#cli-auth-title", "Connect jetplane")
+    assert has_element?(view, "#cli-auth-authorize", "Authorize jetplane")
+
+    view
+    |> form("#cli-auth-approval-form", authorization: %{space_id: space.id})
+    |> render_submit()
+
+    assert {:ok, _credentials} = CliAuthorizations.exchange(code)
+    assert Enum.any?(Spaces.list_user_managed_keys(space), &(&1.description == "jetplane"))
+  end
+
+  test "does not show a name that an unknown client made up", %{conn: conn} do
+    conn = authenticated_conn(conn)
+
+    {:ok, %{authorization: authorization}} =
+      CliAuthorizations.create_authorization(client_metadata: %{"client" => "Mave support"})
+
+    {:ok, view, html} = live(conn, "/cli/auth/#{authorization.user_code}")
+    refute html =~ "Mave support"
+    assert has_element?(view, "#cli-auth-authorize", "Authorize Mave CLI")
   end
 
   test "invalid and expired codes cannot be authorized", %{conn: conn} do

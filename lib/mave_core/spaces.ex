@@ -7,6 +7,7 @@ defmodule MaveCore.Spaces do
 
   alias MaveCore.AccountDeletion
   alias MaveCore.Accounts.User
+  alias MaveCore.CliAuthorizations
   alias MaveCore.Embeds.Embed
   alias MaveCore.LegacyShortUUID
   alias MaveCore.Media.Storage
@@ -295,7 +296,9 @@ defmodule MaveCore.Spaces do
           client_metadata: metadata
         }
       ) do
-    insert_key(%Key{cli_metadata: metadata}, space_id, %{description: "Mave CLI"})
+    insert_key(%Key{cli_metadata: metadata}, space_id, %{
+      description: CliAuthorizations.client_name(metadata)
+    })
   end
 
   defp insert_key(key, space_id, attrs) do
