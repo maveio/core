@@ -16,12 +16,17 @@ login request. Unknown fields are ignored. Metadata is display-only: it grants n
 permissions and cannot select a space or change access level. The browser labels
 the device name as client-supplied.
 
+`client` values listed in `MaveCore.CliAuthorizations` (now only `jetplane`, video
+calls that save recordings in a space) change the name on the approval page and
+the key description. Any other value is shown as **Mave CLI**, so a client cannot
+make up a name.
+
 Approval is restricted to the signed-in user's spaces. Exchanging an approved
 device code creates a read/write space key. Client metadata is display-only and
 cannot change the selected space, authorization or key access level.
 
 Settings → Developer displays CLI keys in the existing **API Keys** table. The
-key description defaults to **Mave CLI**, with the supplied device name (or
+key description defaults to **Mave CLI** (or the name of a known client), with the supplied device name (or
 **Device name unavailable**) and optional CLI version shown underneath. The usual
 reveal, copy, edit, access-level and delete actions apply. No device name is
 inferred from the browser, IP address or existing descriptions. Deleting the key

@@ -21,9 +21,15 @@ defmodule MaveCore.CliAuthorizations do
   # them long enough for the browser page to report an already-used code.
   @retain_after_expiry_seconds 24 * 60 * 60
   @prune_batch_size 10_000
+  # Clients supply their own identifier, so never show an unknown one as a name.
+  @client_names %{"jetplane" => "jetplane"}
 
   def expires_in_seconds, do: @expires_in_seconds
   def poll_interval_seconds, do: @poll_interval_seconds
+
+  @doc "Display name of a known client. Everything else is shown as the Mave CLI."
+  def client_name(%{"client" => client}), do: Map.get(@client_names, client, "Mave CLI")
+  def client_name(_metadata), do: "Mave CLI"
 
   def create_authorization(opts \\ []) do
     now = Keyword.get_lazy(opts, :now, &utc_now/0)
