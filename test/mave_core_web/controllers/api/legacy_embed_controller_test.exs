@@ -58,6 +58,25 @@ defmodule MaveCoreWeb.Api.LegacyEmbedControllerTest do
     }
   end
 
+  test "GET /api/v1/:embed_id follows a video that left the shared storage space", %{
+    conn: conn,
+    space: space,
+    root_video: root_video
+  } do
+    previous = Application.get_env(:mave_core, :shared_storage_space_hash)
+    Application.put_env(:mave_core, :shared_storage_space_hash, "share")
+    on_exit(fn -> restore_env(:shared_storage_space_hash, previous) end)
+    current_id = space.hash <> root_video.hash
+
+    assert %{"id" => ^current_id} =
+             conn |> get(~p"/api/v1/#{"share" <> root_video.hash}") |> json_response(200)
+
+    assert conn |> get(~p"/api/v1/#{"other" <> root_video.hash}") |> json_response(404)
+
+    {:ok, _deleted} = Embeds.delete_embed(root_video)
+    assert conn |> get(~p"/api/v1/#{"share" <> root_video.hash}") |> json_response(404)
+  end
+
   test "GET /api/v1/:embed_id returns the current manifest shape", %{
     conn: conn,
     space: space,

@@ -6,7 +6,11 @@ defmodule MaveCore.Metrics.IngestionBuffer do
   alias Broadway.Message
   alias MaveCore.ClickHouseRepo
   alias MaveCore.EmbedId
+  alias MaveCore.Embeds
   alias MaveCore.Metrics.UserAgent
+  alias MaveCore.SharedStorageSpace
+
+  require Logger
 
   def start_link(_opts) do
     batch_timeout =
@@ -57,7 +61,7 @@ defmodule MaveCore.Metrics.IngestionBuffer do
 
   @impl true
   def handle_batch(:clickhouse, messages, _batch_info, _context) do
-    formatted_rows = Enum.map(messages, & &1.data)
+    formatted_rows = messages |> Enum.map(& &1.data) |> follow_moved_videos()
 
     # We use schema-less insert_all.
     # Must use the dynamic database name.
@@ -77,10 +81,29 @@ defmodule MaveCore.Metrics.IngestionBuffer do
       messages
     rescue
       e ->
-        require Logger
         Logger.error("Failed to insert metrics batch: #{inspect(e)}")
         Enum.map(messages, &Message.failed(&1, e))
     end
+  end
+
+  # A page can still use the ID a video had in the shared storage space after its
+  # space moved to storage of its own. Its events belong to the current space.
+  defp follow_moved_videos(rows) do
+    embed_hashes =
+      for row <- rows, SharedStorageSpace.hash?(row.space_hash), uniq: true, do: row.embed_hash
+
+    current = Embeds.current_space_hashes(embed_hashes)
+
+    Enum.map(rows, fn row ->
+      if SharedStorageSpace.hash?(row.space_hash),
+        do: %{row | space_hash: Map.get(current, row.embed_hash, row.space_hash)},
+        else: row
+    end)
+  rescue
+    error ->
+      # Keep the events under the ID they were sent with.
+      Logger.error("Failed to look up moved videos for metrics: #{inspect(error)}")
+      rows
   end
 
   defp format_row(row) do

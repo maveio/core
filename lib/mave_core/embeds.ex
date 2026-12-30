@@ -291,6 +291,26 @@ defmodule MaveCore.Embeds do
     end
   end
 
+  @doc """
+  Finds the current space hash of videos with an ID in the shared storage space.
+
+  Such a video gets another public ID when its space moves to storage of its own.
+  Its embed hash is unique and stays the same, so it still identifies the video.
+  """
+  @spec current_space_hashes([String.t()]) :: %{String.t() => String.t()}
+  def current_space_hashes([]), do: %{}
+
+  def current_space_hashes(embed_hashes) when is_list(embed_hashes) do
+    from(e in Embed,
+      join: s in assoc(e, :space),
+      where: e.hash in ^embed_hashes,
+      where: is_nil(e.deleted_at) and is_nil(s.deleted_at),
+      select: {e.hash, s.hash}
+    )
+    |> Repo.all()
+    |> Map.new()
+  end
+
   @spec list_root_items(Space.t(), dashboard_tab(), keyword()) :: map()
   def list_root_items(space, tab \\ :all, opts \\ [])
 
