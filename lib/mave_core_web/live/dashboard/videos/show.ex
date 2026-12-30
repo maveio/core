@@ -5,6 +5,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.Show do
   import MaveCoreWeb.DashboardComponents, except: [icon: 1]
 
   alias MaveCore.AudioDescription.Publication
+  alias MaveCore.DashboardActivity
   alias MaveCore.Embeds
   alias MaveCore.Embeds.Embed
   alias MaveCore.Embeds.Events, as: EmbedEvents
@@ -602,6 +603,16 @@ defmodule MaveCoreWeb.Dashboard.Videos.Show do
 
   def handle_event("change_code_preview", %{"preview" => preview}, socket) do
     {:noreply, assign(socket, :code_preview, String.to_existing_atom(preview))}
+  end
+
+  def handle_event("embed_code_copied", _params, socket) do
+    DashboardActivity.record(
+      :embed_code_copied,
+      socket.assigns.current_user,
+      socket.assigns.current_space
+    )
+
+    {:noreply, socket}
   end
 
   def handle_event("upload_completed", _params, socket) do

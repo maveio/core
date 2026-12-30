@@ -272,6 +272,7 @@
           audio_only={match?(%{original: %{audio_only: true}}, @video) and !@replace_mode}
           tabs={code_tabs(@code_preview, @video, @resource_embed)}
           snippet={snippet_string(@code_preview, @video, @resource_embed)}
+          copy_event="embed_code_copied"
           line_numbers={line_numbers(@code_preview, @video, @resource_embed)}
         >
           <:guidance>

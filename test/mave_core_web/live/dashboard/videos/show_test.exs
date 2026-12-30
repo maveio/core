@@ -50,6 +50,19 @@ defmodule MaveCoreWeb.Live.Dashboard.Videos.ShowTest do
     end
   end
 
+  defmodule ActivityRecorder do
+    @behaviour MaveCore.DashboardActivity
+
+    @impl true
+    def record(kind, user, space) do
+      send(:dashboard_activity_test, {:activity, kind, user.id, space.id})
+    end
+  end
+
+  defmodule BrokenActivityRecorder do
+    def record(_kind, _user, _space), do: raise("recorder down")
+  end
+
   setup do
     old_storage_adapter = Application.get_env(:mave_core, :flow_storage_adapter)
 
@@ -91,6 +104,39 @@ defmodule MaveCoreWeb.Live.Dashboard.Videos.ShowTest do
 
       assert has_element?(view, "#video-playback-visibility") == available?
     end
+  end
+
+  test "copying the embed code is reported to the host without trusting the browser", %{
+    conn: conn
+  } do
+    original = Application.get_env(:mave_core, :dashboard_activity_recorder)
+    on_exit(fn -> restore_env(:dashboard_activity_recorder, original) end)
+    Process.register(self(), :dashboard_activity_test)
+
+    {conn, space} = authenticated_conn(conn)
+    embed = video_embed_fixture(space, %{name: "Copied embed code"})
+    {:ok, view, _html} = live(conn, "/videos/#{embed.id}")
+
+    # Without a recorder the button only copies.
+    Application.delete_env(:mave_core, :dashboard_activity_recorder)
+    view |> element("#copy-embed-code") |> render_click()
+    refute_received {:activity, _, _, _}
+
+    Application.put_env(:mave_core, :dashboard_activity_recorder, ActivityRecorder)
+    view |> element("#copy-embed-code") |> render_click()
+    assert_received {:activity, :embed_code_copied, _user_id, space_id}
+    assert space_id == space.id
+
+    render_hook(view, "embed_code_copied", %{"space_id" => Ecto.UUID.generate()})
+    assert_received {:activity, :embed_code_copied, _user_id, ^space_id}
+
+    Application.put_env(:mave_core, :dashboard_activity_recorder, BrokenActivityRecorder)
+
+    assert ExUnit.CaptureLog.capture_log(fn ->
+             view |> element("#copy-embed-code") |> render_click()
+           end) =~ "Dashboard activity recorder failed"
+
+    assert has_element?(view, "#snippet-code")
   end
 
   @tag :private_playback_ui
