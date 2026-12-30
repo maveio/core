@@ -5,6 +5,7 @@ defmodule MaveCoreWeb.Api.LegacyEmbedController do
   alias MaveCore.Embeds
   alias MaveCore.Embeds.{Embed, ManifestPublisher}
   alias MaveCore.PublicApi
+  alias MaveCore.SharedStorageSpace
   alias MaveCore.Spaces
   alias MaveCore.Spaces.Key
   alias MaveCore.Spaces.Space
@@ -15,6 +16,7 @@ defmodule MaveCoreWeb.Api.LegacyEmbedController do
   def embed(conn, %{"embed_id" => embed_id}) do
     with {:ok, %{space_hash: space_hash, embed_hash: embed_hash}} <-
            EmbedId.split(String.trim(embed_id || "")),
+         space_hash = current_space_hash(space_hash, embed_hash),
          %Embed{type: :video} = embed <- Embeds.get_embed_by_hashes(space_hash, embed_hash),
          false <- MaveCore.Playback.protected?(embed),
          {:ok, manifest} <- ManifestPublisher.current(embed) do
@@ -76,6 +78,12 @@ defmodule MaveCoreWeb.Api.LegacyEmbedController do
       _embed ->
         conn |> put_status(:bad_request) |> json(%{error: "Could not delete video"})
     end
+  end
+
+  defp current_space_hash(space_hash, embed_hash) do
+    if SharedStorageSpace.hash?(space_hash),
+      do: Map.get(Embeds.current_space_hashes([embed_hash]), embed_hash, space_hash),
+      else: space_hash
   end
 
   defp jwt_collection_root(%{"collection" => collection})
