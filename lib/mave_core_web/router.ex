@@ -286,6 +286,7 @@ defmodule MaveCoreWeb.Router do
       live "/flow/runs", Dashboard.Flow.Runs, :index
       live "/:space_id/videos", Dashboard.Videos.Index, :index
       live "/:space_id/videos/:id", Dashboard.Videos.Show, :show
+      live "/:space_id/import", Dashboard.Imports.Index, :index
       live "/:space_id/data", Dashboard.Data.Index, :index
       live "/:space_id/data/top", Dashboard.Data.Index, :top_list
       live "/:space_id/settings", Dashboard.Settings.Index, :general
@@ -304,6 +305,10 @@ defmodule MaveCoreWeb.Router do
       live "/cli/auth", CliAuthLive, :enter
       live "/cli/auth/:user_code", CliAuthLive, :authorize
     end
+
+    get "/imports/vimeo/callback", Dashboard.VideoImportController, :callback
+    get "/:space_id/import/vimeo/connect", Dashboard.VideoImportController, :connect
+    get "/:space_id/import/:id/report.csv", Dashboard.VideoImportController, :report
 
     get "/videos/:id/subtitles/:subtitle_id/download", Dashboard.MediaFileController, :download
 

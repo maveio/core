@@ -7,6 +7,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.Index do
   alias MaveCore.Embeds
   alias MaveCore.Embeds.Events, as: EmbedEvents
   alias MaveCore.UsageLimits
+  alias MaveCore.VideoImports
   alias MaveCoreWeb.DashboardComponents
   alias MaveCoreWeb.DashboardRoutes
   alias Phoenix.LiveView.JS
@@ -22,6 +23,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.Index do
      |> assign(:total_pages, 0)
      |> assign(:folders, [])
      |> assign(:videos, [])
+     |> assign(:can_import, VideoImports.enabled?())
      |> assign(:can_create_video, true)
      |> assign(:video_creation_notice, nil)
      |> assign(:video_creation_help, nil)
@@ -113,6 +115,11 @@ defmodule MaveCoreWeb.Dashboard.Videos.Index do
     end
   end
 
+  # The import page belongs to another live session, so it needs a full page load.
+  def handle_event("import_videos", _params, socket) do
+    {:noreply, redirect(socket, to: DashboardRoutes.import_path(socket.assigns.current_space))}
+  end
+
   def handle_event("drop_embed", %{"id" => id} = params, socket) do
     with {:ok, embed} <- Embeds.resolve_dashboard_embed(socket.assigns.current_space, id),
          {:ok, target_folder} <- resolve_drop_target(socket.assigns.current_space, params),
@@ -189,6 +196,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.Index do
 
           <.create_menu_button
             id="videos-create-button"
+            can_import={@can_import}
             video_disabled={!@can_create_video}
             video_disabled_title={@video_creation_help}
           />
@@ -217,6 +225,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.Index do
               <%= if @current_tab != :archive do %>
                 <.create_menu_button
                   id="videos-empty-create-button"
+                  can_import={@can_import}
                   class="mt-8 ml-0"
                   video_disabled={!@can_create_video}
                   video_disabled_title={@video_creation_help}
@@ -320,6 +329,7 @@ defmodule MaveCoreWeb.Dashboard.Videos.Index do
   attr :class, :string, default: nil
   attr :video_disabled, :boolean, default: false
   attr :video_disabled_title, :string, default: nil
+  attr :can_import, :boolean, default: false
 
   defp create_menu_button(assigns) do
     ~H"""
@@ -361,6 +371,14 @@ defmodule MaveCoreWeb.Dashboard.Videos.Index do
       </:item>
       <:item id={"#{@id}-folder"} icon="folder" phx-click="create_folder">
         {gettext("folder") |> String.capitalize()}
+      </:item>
+      <:item
+        :if={@can_import}
+        id={"#{@id}-import"}
+        icon="render"
+        phx-click="import_videos"
+      >
+        <span class="whitespace-nowrap">{gettext("Import from Vimeo")}</span>
       </:item>
     </DashboardComponents.dropdown_button>
     """
