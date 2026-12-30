@@ -16,6 +16,7 @@ defmodule MaveCoreWeb.DashboardComponents.VideoDetail do
   attr(:line_numbers, :list, required: true)
   attr(:audio_only, :boolean, default: false)
   attr(:change_event, :string, default: "change_code_preview")
+  attr(:copy_event, :string, default: nil, doc: "pushed to the LiveView after copying")
   slot(:player, required: true)
   slot(:guidance)
 
@@ -40,7 +41,7 @@ defmodule MaveCoreWeb.DashboardComponents.VideoDetail do
         </div>
       </div>
 
-      <.video_snippet snippet={@snippet} line_numbers={@line_numbers} />
+      <.video_snippet snippet={@snippet} line_numbers={@line_numbers} copy_event={@copy_event} />
     </div>
     """
   end
@@ -158,6 +159,7 @@ defmodule MaveCoreWeb.DashboardComponents.VideoDetail do
 
   attr(:snippet, :string, required: true)
   attr(:line_numbers, :list, required: true)
+  attr(:copy_event, :string, default: nil)
 
   def video_snippet(assigns) do
     ~H"""
@@ -173,8 +175,9 @@ defmodule MaveCoreWeb.DashboardComponents.VideoDetail do
       </div>
       <div class="flex-none flex mr-4">
         <div
+          id="copy-embed-code"
           class="w-12 h-8 pr-0.5 bg-gradient-to-b from-stone-700 to-stone-900 rounded-full text-blue-400 flex items-center ring-1 ring-black border border-stone-700 justify-center transition ease-out cursor-pointer hover:ring-blue-500 hover:text-blue-500"
-          phx-click={JS.dispatch("mave:clipcopy", to: "#snippet-code")}
+          phx-click={copy_snippet(@copy_event)}
         >
           <svg
             xmlns="http://www.w3.org/2000/svg"
@@ -195,6 +198,9 @@ defmodule MaveCoreWeb.DashboardComponents.VideoDetail do
     </code>
     """
   end
+
+  defp copy_snippet(nil), do: JS.dispatch("mave:clipcopy", to: "#snippet-code")
+  defp copy_snippet(event), do: nil |> copy_snippet() |> JS.push(event)
 
   # sobelow_skip ["XSS.Raw"]
   defp highlight_snippet(snippet) do
