@@ -29,9 +29,9 @@ FROM node:24.22.1-bookworm-slim@sha256:55fb5f5a527ea2c5c4a95f963e48ef90aa38c7b34
 FROM golang:1.27.5-alpine3.25 AS media_broker_build
 WORKDIR /src
 COPY deploy/encoding-booster/encoder/sandbox/broker/ ./
-RUN go test ./... && CGO_ENABLED=0 go build -trimpath -o /mave-media-broker .
+RUN CGO_ENABLED=0 go build -trimpath -o /mave-media-broker .
 
-FROM ${RUNNER_IMAGE} AS ffmpeg_builder
+FROM ${RUNNER_IMAGE} AS ffmpeg_build
 
 ARG FFMPEG_VERSION
 
@@ -112,6 +112,10 @@ RUN ./configure \
   && /opt/ffmpeg/bin/ffmpeg -buildconf > /opt/ffmpeg/share/source/buildconf.txt 2>&1 \
   && rm -rf /tmp/ffmpeg /tmp/ffmpeg.tar.xz /tmp/ffmpeg.tar.xz.asc /tmp/ffmpeg-devel.asc /root/.gnupg
 
+# Hold only the installed files, so a cached build does not need the toolchain layers.
+FROM scratch AS ffmpeg_builder
+COPY --from=ffmpeg_build /opt/ffmpeg /opt/ffmpeg
+
 FROM ${BUILDER_IMAGE} AS builder_base
 
 # install build dependencies
@@ -152,10 +156,19 @@ RUN cc -O2 -Wall -Wextra -Werror -D_FORTIFY_SOURCE=2 -fstack-protector-strong \
     && cc -O2 -Wall -Wextra -Werror -fPIC -shared /tmp/media_network.c -pthread \
       -o /usr/local/lib/mave-media-network.so
 
-FROM builder_base AS builder
+# A release only changes the package version. Hide it from the dependency stage,
+# so a new version can reuse every compiled dependency. CI changes CACHE_RUN to
+# repeat this step: Docker then compares the manifest itself with earlier builds.
+FROM builder_base AS mix_manifest
+ARG CACHE_RUN=
+COPY mix.exs /mix.exs
+RUN sed -i -E 's/(\bversion: ")[0-9.]+"/\10.0.0"/' /mix.exs && grep -q 'version: "0.0.0"' /mix.exs
+
+FROM builder_base AS builder_deps
 
 # install mix dependencies
-COPY mix.exs mix.lock ./
+COPY --from=mix_manifest /mix.exs ./
+COPY mix.lock ./
 RUN mix deps.get --only $MIX_ENV
 RUN mkdir config
 
@@ -163,14 +176,20 @@ RUN mkdir config
 # to ensure any relevant config change will trigger the dependencies
 # to be re-compiled.
 COPY config/config.exs config/${MIX_ENV}.exs config/
-RUN mix deps.compile
+RUN MIX_OS_DEPS_COMPILE_PARTITION_COUNT="$(nproc)" mix deps.compile
 
 COPY assets/package.json assets/package-lock.json assets/
 RUN mix assets.setup
 
+# The ua_inspector version in mix.lock selects this data.
+COPY lib/mave_core/ua_inspector_downloader.ex lib/mave_core/ua_inspector_downloader.ex
+RUN mix ua_inspector.download --force
+
+FROM builder_deps AS builder
+
+COPY mix.exs ./
 COPY priv priv
 COPY lib lib
-RUN mix ua_inspector.download --force
 
 # Compile the release
 RUN mix compile

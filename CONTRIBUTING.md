@@ -79,6 +79,11 @@ Use `mix test test/path/to/file_test.exs` while iterating. If FFmpeg or MinIO
 is unavailable, `SKIP_INTEGRATION=true mix test` runs the remaining tests;
 report that limitation, not a complete passing suite.
 
+CI runs the same tests with `.github/scripts/run-test-suite.sh`, which gives
+parallel processes their own databases and temporary directories. Run it with
+Bash 4 or later to test the complete suite faster. Put a test that needs
+ClickHouse to itself in `test/mave_core/analytics`.
+
 ## Run the dashboard in development
 
 Keep those services and environment variables. In the same shell:

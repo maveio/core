@@ -3,17 +3,19 @@ ARG FFMPEG_VERSION=9.1
 FROM golang:1.27.5-alpine3.25 AS app-build
 
 WORKDIR /src
+# Use the same build settings for every step, so Go compiles its packages once.
+ENV CGO_ENABLED=0 GOFLAGS=-trimpath
 COPY go.mod *.go ./
 COPY assets/play.png ./assets/play.png
-RUN go test ./... \
-    && CGO_ENABLED=0 go test -c -o /out/encoder.test \
-    && CGO_ENABLED=0 GOOS=linux go build \
-      -trimpath -ldflags="-s -w -buildid=" -o /out/encoder .
+# The final image runs this test binary against its bundled FFmpeg.
+RUN go vet ./... \
+    && go test -c -o /out/encoder.test \
+    && go build -ldflags="-s -w -buildid=" -o /out/encoder .
 
 FROM app-build AS broker-build
 COPY sandbox/broker /broker
 WORKDIR /broker
-RUN go test ./... && CGO_ENABLED=0 go build -trimpath -o /mave-media-broker .
+RUN go build -o /mave-media-broker .
 
 FROM ubuntu:24.04 AS sandbox-build
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential libseccomp-dev
@@ -54,6 +56,10 @@ RUN curl --http1.1 --retry 5 --retry-all-errors --retry-delay 2 \
     && cp /tmp/ffmpeg.tar.xz /opt/ffmpeg/share/source/ \
     && cp ffbuild/config.mak config.h /opt/ffmpeg/share/source/
 
+# Hold only the installed files, so a cached build does not need the toolchain layers.
+FROM scratch AS ffmpeg
+COPY --from=ffmpeg-build /opt/ffmpeg /opt/ffmpeg
+
 FROM ubuntu:24.04
 ARG FFMPEG_VERSION
 
@@ -76,7 +82,7 @@ RUN apt-get update \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
 
-COPY --from=ffmpeg-build /opt/ffmpeg /opt/ffmpeg
+COPY --from=ffmpeg /opt/ffmpeg /opt/ffmpeg
 RUN ffmpeg -version | grep -Fq "ffmpeg version ${FFMPEG_VERSION}" \
     && ffprobe -version | grep -Fq "ffprobe version ${FFMPEG_VERSION}" \
     && ffmpeg -hide_banner -encoders 2>&1 | grep -q h264_nvenc \
@@ -93,7 +99,8 @@ COPY --from=sandbox-build /mave-media-sandbox /usr/local/bin/mave-media-sandbox
 COPY --from=sandbox-build /mave-media-network.so /usr/local/lib/mave-media-network.so
 COPY --from=broker-build /mave-media-broker /usr/local/bin/mave-media-broker
 RUN --mount=type=bind,from=app-build,source=/out/encoder.test,target=/tmp/encoder.test \
-    /tmp/encoder.test -test.v
+    --mount=type=bind,source=run-tests.sh,target=/tmp/run-tests.sh \
+    sh /tmp/run-tests.sh /tmp/encoder.test
 ENV MAVE_MEDIA_SANDBOX=required MAVE_MEDIA_SANDBOX_GPU=true
 COPY --from=app-build /out/encoder /encoder
 

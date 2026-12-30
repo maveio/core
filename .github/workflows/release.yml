@@ -45,7 +45,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Test a fresh installation from a source archive
+      - name: Prepare runner DNS
+        run: bash .github/scripts/prepare-runner-network.sh
+      - name: Unpack a source archive
         env:
           RELEASE_VERSION: ${{ needs.version.outputs.version }}
         run: |
@@ -53,7 +55,32 @@ jobs:
           mkdir "$source_dir"
           git archive HEAD | tar -x -C "$source_dir"
           python3 "$source_dir/.github/scripts/release.py" apply
-          "$source_dir/deploy/self-hosted/smoke.sh"
+      - name: Pull service images while Core builds
+        run: |
+          # The test pulls any image that is still missing.
+          docker compose -f "$RUNNER_TEMP/core-source/deploy/self-hosted/compose.yml" \
+            pull --quiet postgres clickhouse upload caddy >"$RUNNER_TEMP/pull.log" 2>&1 &
+      # Docker Compose builds MinIO again in the smoke test and finds these stages.
+      - name: Prepare MinIO
+        uses: ./.github/actions/build-image
+        with:
+          name: minio
+          context: ${{ runner.temp }}/core-source/deploy/minio
+          cached-stages: server client
+          source-hash: ${{ hashFiles('deploy/minio/**') }}
+          save: false
+      - name: Build the release image from the source archive
+        uses: ./.github/actions/build-image
+        with:
+          name: core
+          context: ${{ runner.temp }}/core-source
+          tag: mave-core:release
+          build-options: --target final --build-arg VCS_REF=source-archive
+          cached-stages: ffmpeg_builder builder_deps
+          source-hash: ${{ hashFiles('Dockerfile', 'mix.lock', 'config/config.exs', 'config/prod.exs', 'assets/package-lock.json', 'deploy/encoding-booster/encoder/sandbox/**', 'lib/mave_core/ua_inspector_downloader.ex') }}
+          save: false
+      - name: Test a fresh installation
+        run: '"$RUNNER_TEMP/core-source/deploy/self-hosted/smoke.sh" --image mave-core:release'
       - name: Show redacted installation diagnostics
         if: failure()
         run: |

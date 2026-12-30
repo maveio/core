@@ -13,7 +13,7 @@ usage() {
     '' \
     'Builds Core, then tests a fresh, isolated self-hosted installation.' \
     'Use --image to test an already-built local image without rebuilding.' \
-    'Requires Docker Compose v2 with !reset support, Python 3, openssl and Git.' \
+    'Requires Docker 25+, Compose v2 with !reset support, Python 3, openssl and Git.' \
     'Uses a temporary localhost upload port; no existing .env, development data or SaaS services.'
 }
 
