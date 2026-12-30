@@ -39,6 +39,8 @@ x-core-environment: &core-environment
   SMTP_PASSWORD: ${SMTP_PASSWORD:-}
   SMTP_TLS: ${SMTP_TLS:-always}
   SMTP_SSL: ${SMTP_SSL:-false}
+  VIMEO_CLIENT_ID: ${VIMEO_CLIENT_ID:-}
+  VIMEO_CLIENT_SECRET: ${VIMEO_CLIENT_SECRET:-}
 
 x-core-service: &core-service
   image: ${MAVE_CORE_IMAGE:-mave-core:local}

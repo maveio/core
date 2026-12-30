@@ -45,6 +45,10 @@ defmodule MaveCoreWeb.DashboardRoutes do
     )
   end
 
+  def import_path(space), do: path_for(space, "/import", [], [])
+  def import_connect_path(space), do: path_for(space, "/import/vimeo/connect", [], [])
+  def import_report_path(space, id), do: path_for(space, "/import/#{id}/report.csv", [], [])
+
   def settings_path(space_or_user, tab \\ nil, opts \\ []) do
     suffix =
       case tab do

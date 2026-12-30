@@ -194,6 +194,11 @@ MAVE_PUBLIC_REGISTRATION_MAX_USERS=100
 
 Existing users can log in when signup is disabled or its limit is reached.
 
+## Vimeo import
+
+Set `VIMEO_CLIENT_ID` and `VIMEO_CLIENT_SECRET` in `.env` to let members import
+their Vimeo library. See [Import from Vimeo](../../docs/vimeo_import.md).
+
 ## Media and storage
 
 Direct uploads and remote imports share a 20 GiB per-file hard limit.

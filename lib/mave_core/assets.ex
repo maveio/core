@@ -1070,6 +1070,26 @@ defmodule MaveCore.Assets do
     end
   end
 
+  @doc "Stores WebVTT that was fetched elsewhere as a subtitle track of the current video."
+  @spec ingest_subtitle_body(Embed.t(), String.t(), binary()) ::
+          {:ok, Subtitle.t()} | {:error, term()}
+  def ingest_subtitle_body(%Embed{} = embed, language, body) when is_binary(body) do
+    embed = Repo.preload(embed, [:space, asset: [:current_video]])
+
+    with %Video{} = video <- embed.asset && embed.asset.current_video,
+         {:ok, language} <- require_binary(normalize_language(language), :language),
+         {:ok, region} <- require_binary(embed.space.region || "default", :region),
+         {:ok, stored} <- store_subtitle_source(embed, language, body, region),
+         {:ok, subtitle} <- upsert_uploaded_subtitle(video, %{}, language, stored.key),
+         {:ok, _playlist} <- rebuild_hls_master_playlist(embed, region),
+         {:ok, _manifest} <- ManifestPublisher.publish(embed) do
+      {:ok, subtitle}
+    else
+      nil -> {:error, :missing_current_video}
+      {:error, _reason} = error -> error
+    end
+  end
+
   def refresh_audio_outputs(%Embed{} = embed) do
     embed = Repo.preload(embed, [:space, asset: [:current_video]])
 
@@ -1340,16 +1360,19 @@ defmodule MaveCore.Assets do
          destination_region,
          source_region
        ) do
-    storage = storage_adapter()
+    with {:ok, body} <- storage_adapter().get(source_bucket, source_key, source_region),
+         do: store_subtitle_source(embed, language, body, destination_region)
+  end
+
+  defp store_subtitle_source(%Embed{} = embed, language, body, destination_region) do
     destination_bucket = Storage.bucket_for_space(embed.space.hash, destination_region)
 
     destination_key =
       subtitle_source_key(embed.hash, Embeds.current_video_version(embed), language)
 
-    with {:ok, body} <- storage.get(source_bucket, source_key, source_region),
-         :ok <- SubtitleDocument.validate_upload(body),
+    with :ok <- SubtitleDocument.validate_upload(body),
          {:ok, _body} <-
-           storage.put_public(
+           storage_adapter().put_public(
              destination_bucket,
              destination_key,
              body,
